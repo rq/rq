@@ -1,4 +1,5 @@
 import os
+import subprocess
 import time
 
 from fib import slow_fib
@@ -22,7 +23,7 @@ def wait_for_all(jobs):
     start_time = time.time()
     done = False
     while not done:
-        os.system('clear')
+        subprocess.run(["clear"])
         print(f'Asynchronously: (now = {time.time() - start_time:.2f})')
         done = True
         for job in jobs:
