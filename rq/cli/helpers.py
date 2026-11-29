@@ -23,7 +23,7 @@ from rq.defaults import (
     DEFAULT_WORKER_CLASS,
 )
 from rq.logutils import setup_loghandlers
-from rq.utils import import_attribute, import_job_class, import_worker_class, now, parse_timeout
+from rq.utils import import_attribute, import_job_class, import_queue_class, import_worker_class, now, parse_timeout
 from rq.worker import WorkerStatus
 
 red = partial(click.style, fg='red')
@@ -354,26 +354,26 @@ class CliConfig:
 
         try:
             self.worker_class = import_worker_class(worker_class)
-        except (ImportError, AttributeError) as exc:
+        except (ImportError, AttributeError, ValueError) as exc:
             raise click.BadParameter(str(exc), param_hint='--worker-class')
         try:
             self.job_class = import_job_class(job_class)
-        except (ImportError, AttributeError) as exc:
+        except (ImportError, AttributeError, ValueError) as exc:
             raise click.BadParameter(str(exc), param_hint='--job-class')
 
         try:
             self.death_penalty_class = import_attribute(death_penalty_class)
-        except (ImportError, AttributeError) as exc:
+        except (ImportError, AttributeError, ValueError) as exc:
             raise click.BadParameter(str(exc), param_hint='--death-penalty-class')
 
         try:
-            self.queue_class = import_attribute(queue_class)
-        except (ImportError, AttributeError) as exc:
+            self.queue_class = import_queue_class(queue_class)
+        except (ImportError, AttributeError, ValueError) as exc:
             raise click.BadParameter(str(exc), param_hint='--queue-class')
 
         try:
             self.connection_class: type[Redis] = cast(type[Redis], import_attribute(connection_class))
-        except (ImportError, AttributeError) as exc:
+        except (ImportError, AttributeError, ValueError) as exc:
             raise click.BadParameter(str(exc), param_hint='--connection-class')
 
     @property
