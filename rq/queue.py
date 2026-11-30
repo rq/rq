@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 from .callbacks import Callback, execute_failure_callback, execute_success_callback
 from .defaults import DEFAULT_RESULT_TTL, RQ_KEY_PREFIX
 from .dependency import Dependency
-from .exceptions import DequeueTimeout, NoSuchJobError
+from .exceptions import DequeueTimeout, NoSuchJobError, UnsupportedCompressionError
 from .intermediate_queue import IntermediateQueue
 from .job import Job, JobStatus
 from .job_lifecycle import format_exc_info, record_job_failure
@@ -42,6 +42,18 @@ from .utils import as_text, backend_class, compact, get_version, import_attribut
 from .webhook import Webhook
 
 logger = logging.getLogger('rq.queue')
+
+_PUSH_JOB_IF_MISSING_SCRIPT = """
+local job_ids = redis.call('LRANGE', KEYS[1], 0, -1)
+for _, queued_job_id in ipairs(job_ids) do
+    if queued_job_id == ARGV[1] then
+        return 0
+    end
+end
+
+redis.call('LPUSH', KEYS[1], ARGV[1])
+return 1
+"""
 
 
 class EnqueueData(
@@ -1795,7 +1807,8 @@ class Queue:
         """
         queue_keys = [queue.key for queue in queues]
         while True:
-            if len(queue_keys) == 1 and get_version(connection) >= (6, 2, 0):
+            from_intermediate_queue = len(queue_keys) == 1 and get_version(connection) >= (6, 2, 0)
+            if from_intermediate_queue:
                 result = cls.lmove(connection, queue_keys[0], timeout)
             else:
                 result = cls.lpop(queue_keys, timeout, connection=connection)
@@ -1809,10 +1822,17 @@ class Queue:
                 job_class=job_class,
                 serializer=serializer,
                 death_penalty_class=death_penalty_class,
+                from_intermediate_queue=from_intermediate_queue,
             )
             if job_fetch_result is None:
                 continue
             return job_fetch_result
+
+    @classmethod
+    def _push_job_id_if_missing(cls, connection: Redis, queue_key: str, job_id: str) -> bool:
+        """Push a popped job ID back to the front of its ready queue if not already queued."""
+        script = connection.register_script(_PUSH_JOB_IF_MISSING_SCRIPT)
+        return bool(script(keys=[queue_key], args=[job_id]))
 
     @classmethod
     def _fetch_dequeued_job(
@@ -1823,6 +1843,7 @@ class Queue:
         job_class: type[Job] | None = None,
         serializer: Serializer | str | None = None,
         death_penalty_class: type[BaseDeathPenalty] | None = None,
+        from_intermediate_queue: bool = False,
     ) -> tuple[Job, Queue] | None:
         """Post-pop processing shared by `dequeue_any` and the async worker:
         rebuild the Queue from its key and fetch the Job. Returns None when the
@@ -1843,6 +1864,11 @@ class Queue:
             # Silently pass on jobs that don't exist (anymore)
             return None
         except Exception as e:
+            if isinstance(e, UnsupportedCompressionError):
+                if from_intermediate_queue:
+                    queue.intermediate_queue._restore_to_queue(job_id)
+                else:
+                    cls._push_job_id_if_missing(connection, queue_key, job_id)
             # Attach queue information on the exception for improved error
             # reporting
             e.job_id = job_id  # type: ignore[attr-defined]

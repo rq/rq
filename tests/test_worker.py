@@ -394,22 +394,92 @@ class TestWorker(RQTestCase):
         self.assertTrue(worker.work(burst=True))
         self.assertEqual(job.get_status(refresh=True), JobStatus.FINISHED)
 
-    def test_worker_fails_when_zstd_is_unavailable(self):
-        """A worker raises UnsupportedCompressionError when dequeuing a Zstandard job without support."""
-        queue = Queue('zstd-worker-unsupported', connection=self.connection)
-        job = Job.create(func=say_hello, origin=queue.name, connection=self.connection)
-        job.save()
-        self.connection.hset(job.key, 'data', ZSTD_MAGIC + b'payload')
-        queue.push_job_id(job.id)
+    def test_multi_queue_zstd_job_recovered_by_compatible_worker(self):
+        """A multi-queue worker failing on Zstd preserves jobs for a compatible worker."""
+        if zstd is None:
+            self.skipTest('Zstandard is not available')
 
-        worker = Worker([queue], connection=self.connection)
+        queue = Queue('zstd-multi-queue', connection=self.connection, use_zstd=True)
+        other_queue = Queue('zstd-multi-other', connection=self.connection)
+        zstd_job = queue.enqueue(say_hello, 'Zstandard job')
+        following_job = queue.enqueue(say_hello, 'following job')
+
+        incompatible_worker = Worker([queue, other_queue], connection=self.connection)
+        with mock.patch('rq.job.zstd', None):
+            self.assertFalse(incompatible_worker.work(burst=True))
+
+        self.assertEqual(queue.get_job_ids(), [zstd_job.id, following_job.id])
+        self.assertEqual(queue.intermediate_queue.get_job_ids(), [])
+        self.assertEqual(zstd_job.get_status(refresh=True), JobStatus.QUEUED)
+
+        compatible_worker = Worker([queue, other_queue], connection=self.connection)
+        self.assertTrue(compatible_worker.work(burst=True))
+        self.assertEqual(queue.get_job_ids(), [])
+        self.assertEqual(zstd_job.get_status(refresh=True), JobStatus.FINISHED)
+        self.assertEqual(following_job.get_status(refresh=True), JobStatus.FINISHED)
+
+    @min_redis_version((6, 2, 0))
+    def test_single_queue_zstd_job_recovered_by_compatible_worker(self):
+        """A single-queue worker failing on Zstd preserves the job from intermediate for a compatible worker."""
+        if zstd is None:
+            self.skipTest('Zstandard is not available')
+
+        queue = Queue('zstd-single-queue', connection=self.connection, use_zstd=True)
+        zstd_job = queue.enqueue(say_hello, 'Zstandard job')
+
+        incompatible_worker = Worker([queue], connection=self.connection)
+        with mock.patch('rq.job.zstd', None):
+            self.assertFalse(incompatible_worker.work(burst=True))
+
+        self.assertEqual(queue.get_job_ids(), [zstd_job.id])
+        self.assertEqual(queue.intermediate_queue.get_job_ids(), [])
+        self.assertEqual(zstd_job.get_status(refresh=True), JobStatus.QUEUED)
+
+        compatible_worker = Worker([queue], connection=self.connection)
+        self.assertTrue(compatible_worker.work(burst=True))
+        self.assertEqual(queue.get_job_ids(), [])
+        self.assertEqual(zstd_job.get_status(refresh=True), JobStatus.FINISHED)
+
+    def test_worker_preserves_unreadable_zstd_job_across_dequeue_paths(self):
+        """LPOP and LMOVE preserve unreadable Zstd jobs without touching unrelated intermediate entries."""
+        queue = Queue('zstd-worker-unsupported', connection=self.connection)
+        other_queue = Queue('zstd-worker-other', connection=self.connection)
+        job = queue.enqueue(say_hello)
+        unsupported_data = ZSTD_MAGIC + b'payload'
+        self.connection.hset(job.key, 'data', unsupported_data)
+        # Ensure LPOP recovery never touches intermediate_queue entries owned elsewhere.
+        self.connection.rpush(queue.intermediate_queue_key, job.id)
+
+        worker = Worker([queue, other_queue], connection=self.connection)
         with mock.patch('rq.job.zstd', None):
             with self.assertRaises(UnsupportedCompressionError):
                 worker.dequeue_job_and_maintain_ttl(10)
 
-        queue.push_job_id(job.id)
+        self.assertEqual(queue.get_job_ids(), [job.id])
+        self.assertEqual(queue.intermediate_queue.get_job_ids(), [job.id])
+
+        # Clear the synthetic intermediate entry, then let single-queue work() consume the preserved ID.
+        self.connection.delete(queue.intermediate_queue_key)
         with mock.patch('rq.job.zstd', None):
             self.assertFalse(Worker([queue], connection=self.connection).work(burst=True))
+
+        self.assertEqual(queue.get_job_ids(), [job.id])
+        self.assertEqual(queue.intermediate_queue.get_job_ids(), [])
+        self.assertEqual(self.connection.hget(job.key, 'data'), unsupported_data)
+        self.assertEqual(job.get_status(refresh=True), JobStatus.QUEUED)
+
+    def test_unrelated_restore_error_is_not_requeued(self):
+        """Programming errors during Job.restore() are not re-pushed to the ready queue."""
+        queue = Queue('runtime-error-restore', connection=self.connection)
+        queue.enqueue(say_hello)
+        other_queue = Queue('runtime-error-other', connection=self.connection)
+
+        with mock.patch.object(Job, 'restore', side_effect=RuntimeError('restore bug')):
+            with self.assertRaisesRegex(RuntimeError, 'restore bug'):
+                Queue.dequeue_any([queue, other_queue], timeout=None, connection=self.connection)
+
+        self.assertEqual(queue.get_job_ids(), [])
+        self.assertEqual(queue.intermediate_queue.get_job_ids(), [])
 
     def test_heartbeat(self):
         """Heartbeat saves last_heartbeat"""

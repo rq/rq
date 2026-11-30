@@ -1,11 +1,13 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from threading import Barrier
+from unittest.mock import Mock, patch
 
 import pytest
 
 from rq import Queue, Worker
 from rq.intermediate_queue import IntermediateQueue
-from rq.job import JobStatus
+from rq.job import ZSTD_MAGIC, Job, JobStatus, zstd
 from rq.maintenance import clean_intermediate_queue
 from tests import RQTestCase, min_redis_version
 from tests.fixtures import say_hello
@@ -217,3 +219,87 @@ class TestIntermediateQueue(RQTestCase):
         with pytest.deprecated_call():
             worker = Worker(self.queue, connection=self.connection)
             clean_intermediate_queue(worker, self.queue)
+
+    def test_cleanup_recovers_stranded_zstd_job_after_grace_period(self):
+        """Cleanup restores an unreadable Zstd job after the grace period without failing it."""
+        if zstd is not None:
+            queue = Queue('zstd-cleanup', connection=self.connection, use_zstd=True)
+            job = queue.enqueue(say_hello, 'recovered')
+            self.connection.lmove(queue.key, queue.intermediate_queue_key)
+        else:
+            queue = self.queue
+            job = queue.enqueue(say_hello, 'recovered')
+            self.connection.lmove(queue.key, queue.intermediate_queue_key)
+            self.connection.hset(job.key, 'data', ZSTD_MAGIC + b'payload')
+
+        intermediate_queue = queue.intermediate_queue
+        incompatible_worker = Worker([queue], connection=self.connection)
+
+        with patch('rq.job.zstd', None):
+            # First pass sets first_seen and waits to protect any in-flight worker.
+            intermediate_queue.cleanup(incompatible_worker, queue)
+            self.assertEqual(intermediate_queue.get_job_ids(), [job.id])
+            self.assertEqual(queue.get_job_ids(), [])
+            self.assertIsNotNone(intermediate_queue.get_first_seen(job.id))
+
+            # Once aged past the grace period, cleanup restores it to the ready queue.
+            first_seen_key = intermediate_queue.get_first_seen_key(job.id)
+            two_minutes_ago = datetime.now(tz=timezone.utc) - timedelta(minutes=2)
+            self.connection.set(first_seen_key, two_minutes_ago.timestamp(), ex=3600)
+            intermediate_queue.cleanup(incompatible_worker, queue)
+
+        self.assertEqual(intermediate_queue.get_job_ids(), [])
+        self.assertIsNone(intermediate_queue.get_first_seen(job.id))
+        self.assertEqual(queue.get_job_ids(), [job.id])
+        self.assertEqual(job.get_status(refresh=True), JobStatus.QUEUED)
+
+        if zstd is not None:
+            compatible_worker = Worker([queue], connection=self.connection)
+            self.assertTrue(compatible_worker.work(burst=True))
+            self.assertEqual(queue.get_job_ids(), [])
+            self.assertEqual(job.get_status(refresh=True), JobStatus.FINISHED)
+
+    def test_cleanup_skips_zstd_job_with_active_execution_and_propagates_other_errors(self):
+        """Cleanup does not restore an unreadable job with an active execution and propagates unrelated errors."""
+        job = Job.create(func=say_hello, origin=self.queue.name, connection=self.connection)
+        job.save()
+        self.connection.hset(job.key, 'data', ZSTD_MAGIC + b'payload')
+        self.connection.rpush(self.intermediate_queue.key, job.id)
+
+        first_seen_key = self.intermediate_queue.get_first_seen_key(job.id)
+        two_minutes_ago = datetime.now(tz=timezone.utc) - timedelta(minutes=2)
+        self.connection.set(first_seen_key, two_minutes_ago.timestamp(), ex=3600)
+
+        worker = Worker([self.queue], connection=self.connection)
+        worker.prepare_execution(job)
+
+        with patch('rq.job.zstd', None):
+            self.intermediate_queue.cleanup(worker, self.queue)
+            self.assertFalse(self.intermediate_queue._restore_to_queue(job.id))
+
+        self.assertEqual(self.intermediate_queue.get_job_ids(), [job.id])
+        self.assertEqual(self.queue.get_job_ids(), [])
+
+        with patch.object(self.queue, 'fetch_job', side_effect=RuntimeError('cleanup bug')):
+            with self.assertRaisesRegex(RuntimeError, 'cleanup bug'):
+                self.intermediate_queue.cleanup(Mock(), self.queue)
+
+        self.assertEqual(self.intermediate_queue.get_job_ids(), [job.id])
+        self.assertEqual(self.queue.get_job_ids(), [])
+
+    def test_concurrent_restore_to_queue_is_atomic_and_idempotent(self):
+        """Concurrent restoration of an intermediate entry adds only one ready-queue entry."""
+        job = self.queue.enqueue(say_hello)
+        self.connection.lmove(self.queue.key, self.intermediate_queue.key)
+        barrier = Barrier(2)
+
+        def restore_job():
+            barrier.wait()
+            return self.intermediate_queue._restore_to_queue(job.id)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = [future.result() for future in [executor.submit(restore_job) for _ in range(2)]]
+
+        self.assertEqual(sorted(results), [False, True])
+        self.assertEqual(self.queue.get_job_ids(), [job.id])
+        self.assertEqual(self.intermediate_queue.get_job_ids(), [])
