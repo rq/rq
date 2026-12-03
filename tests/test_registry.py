@@ -1026,6 +1026,23 @@ class TestStartedJobRegistry(RQTestCase):
         self.assertIs(settled, True)
         self.assertIsNotNone(job.latest_result())
 
+    def test_canceling_the_new_execution_does_not_let_the_old_one_settle(self):
+        """The cancel exemption belongs to the execution that was canceled, not to every execution."""
+        self.queue.enqueue(say_hello, retry=Retry(max=1))
+        worker_a = SimpleWorker([self.queue], connection=self.connection)
+        job, execution_a = self._start(worker_a)
+        job_b, _execution_b = self._reclaim(job, execution_a)
+        job_b.cancel()
+
+        worker_a.handle_execution_ended(job, self.queue, job.success_callback_timeout)
+        settled = worker_a.handle_job_success(
+            job=job, queue=self.queue, started_job_registry=self.registry, execution=execution_a
+        )
+
+        self.assertIs(settled, False)
+        self.assertEqual(Job.fetch(job.id, connection=self.connection).get_status(), JobStatus.CANCELED)
+        self.assertNotIn(job.id, FinishedJobRegistry(connection=self.connection))
+
     def test_a_current_execution_still_settles_the_job(self):
         self.queue.enqueue(say_hello)
         worker = SimpleWorker([self.queue], connection=self.connection)

@@ -1576,14 +1576,14 @@ class BaseWorker:
         """True if StartedJobRegistry.cleanup handed the job on after this execution's lease expired."""
         if connection.zscore(registry.key, execution.composite_key) is not None:
             return False
-        # cancel(), stop and delete() also drop the entry, but leave the job to this execution.
-        status = connection.hget(job.key, 'status')
+        # cancel(), stop and delete() also drop the entry. They leave the job to this execution
+        # only while no other worker has started it since.
+        status, worker_name = cast('list[bytes | None]', connection.hmget(job.key, ['status', 'worker_name']))
         if status is None:
             return False
-        return JobStatus(as_text(cast('bytes | str', status))) not in (
-            JobStatus.CANCELED,
-            JobStatus.STOPPED,
-        )
+        if JobStatus(as_text(status)) not in (JobStatus.CANCELED, JobStatus.STOPPED):
+            return True
+        return bool(execution.worker_name) and as_text(worker_name or b'') != execution.worker_name
 
     def _discard_reclaimed_execution(self, job: Job, execution: Execution) -> None:
         """Drops this worker's record of an execution that cleanup has already reclaimed."""
