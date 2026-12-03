@@ -102,3 +102,13 @@ class TestTimerDeathPenaltyIsolatesException(unittest.TestCase):
             str(context.exception),
             'Task exceeded maximum timeout value (1 seconds)',
         )
+
+        with self.assertRaises(JobTimeoutException) as context:
+            with TimerDeathPenalty(1):
+                with TimerDeathPenalty(30):
+                    thread_friendly_sleep_func(3)
+
+        self.assertEqual(
+            str(context.exception),
+            'Task exceeded maximum timeout value (1 seconds)',
+        )
