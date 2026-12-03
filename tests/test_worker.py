@@ -77,8 +77,15 @@ class TestWorker(RQTestCase):
     def test_install_signal_handlers_without_sigbreak(self):
         """On platforms without SIGBREAK only SIGINT and SIGTERM are registered."""
         w = Worker('foo', connection=self.connection)
-        with mock.patch('rq.worker.base.signal.signal') as mock_signal:
-            w._install_signal_handlers()
+        sigbreak = getattr(signal, 'SIGBREAK', None)
+        if sigbreak is not None:
+            delattr(signal, 'SIGBREAK')
+        try:
+            with mock.patch('rq.worker.base.signal.signal') as mock_signal:
+                w._install_signal_handlers()
+        finally:
+            if sigbreak is not None:
+                signal.SIGBREAK = sigbreak
         self.assertEqual(
             mock_signal.call_args_list,
             [mock.call(signal.SIGINT, w.request_stop), mock.call(signal.SIGTERM, w.request_stop)],
