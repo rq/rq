@@ -58,6 +58,48 @@ class CustomQueue(Queue):
 
 
 class TestWorker(RQTestCase):
+    def test_install_signal_handlers_registers_sigbreak_on_windows(self):
+        """On Windows, SIGBREAK (CTRL_BREAK_EVENT) triggers a warm shutdown like SIGINT/SIGTERM."""
+        w = Worker('foo', connection=self.connection)
+        # 21 is the value of signal.SIGBREAK on Windows
+        with mock.patch.object(signal, 'SIGBREAK', 21, create=True):
+            with mock.patch('rq.worker.base.signal.signal') as mock_signal:
+                w._install_signal_handlers()
+        self.assertEqual(
+            mock_signal.call_args_list,
+            [
+                mock.call(signal.SIGINT, w.request_stop),
+                mock.call(signal.SIGTERM, w.request_stop),
+                mock.call(21, w.request_stop),
+            ],
+        )
+
+    def test_install_signal_handlers_without_sigbreak(self):
+        """On platforms without SIGBREAK only SIGINT and SIGTERM are registered."""
+        w = Worker('foo', connection=self.connection)
+        with mock.patch('rq.worker.base.signal.signal') as mock_signal:
+            w._install_signal_handlers()
+        self.assertEqual(
+            mock_signal.call_args_list,
+            [mock.call(signal.SIGINT, w.request_stop), mock.call(signal.SIGTERM, w.request_stop)],
+        )
+
+    def test_request_stop_rearms_sigbreak_to_force_stop(self):
+        """A second CTRL_BREAK_EVENT escalates to a force stop, like a second SIGINT/SIGTERM."""
+        w = Worker('foo', connection=self.connection)
+        with mock.patch.object(signal, 'SIGBREAK', 21, create=True):
+            with mock.patch('rq.worker.base.signal.signal') as mock_signal:
+                with mock.patch.object(w, 'handle_warm_shutdown_request'), mock.patch.object(w, '_shutdown'):
+                    w.request_stop(21, None)
+        self.assertEqual(
+            mock_signal.call_args_list,
+            [
+                mock.call(signal.SIGINT, w.request_force_stop),
+                mock.call(signal.SIGTERM, w.request_force_stop),
+                mock.call(21, w.request_force_stop),
+            ],
+        )
+
     def test_create_worker(self):
         """Worker creation using various inputs."""
 
