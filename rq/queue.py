@@ -1779,9 +1779,19 @@ class Queue:
             job, queue (Tuple[Job, Queue]): A tuple of Job, Queue
         """
         queue_keys = [queue.key for queue in queues]
+        can_move = len(queue_keys) == 1 or (bool(queue_keys) and timeout is None)
+        supports_move = can_move and get_version(connection) >= (6, 2, 0)
         while True:
-            if len(queue_keys) == 1 and get_version(connection) >= (6, 2, 0):
+            if supports_move and len(queue_keys) == 1:
                 result = cls.lmove(connection, queue_keys[0], timeout)
+            elif supports_move and timeout is None:
+                # A nonblocking priority scan can move the job atomically on
+                # each queue. Redis cannot block on a move from multiple queues.
+                result = None
+                for key in queue_keys:
+                    result = cls.lmove(connection, key, timeout=None)
+                    if result is not None:
+                        break
             else:
                 result = cls.lpop(queue_keys, timeout, connection=connection)
             if result is None:
@@ -1797,6 +1807,7 @@ class Queue:
             )
             if job_fetch_result is None:
                 continue
+            job_fetch_result[0]._claimed_in_intermediate_queue = supports_move
             return job_fetch_result
 
     @classmethod

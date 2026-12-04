@@ -263,6 +263,7 @@ for name, value in worker_attributes.items():
 
 # Reconstruct job, queue and execution objects
 job = worker.job_class.fetch({job.id!r}, connection=worker.connection, serializer=worker.serializer)
+job._claimed_in_intermediate_queue = {job._claimed_in_intermediate_queue!r}
 queue = worker.queue_class(
     {queue.name!r},
     connection=worker.connection,

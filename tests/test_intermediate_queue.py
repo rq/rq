@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import pytest
 
-from rq import Queue, Worker
+from rq import Queue, SimpleWorker, Worker
 from rq.intermediate_queue import IntermediateQueue
 from rq.job import JobStatus
 from rq.maintenance import clean_intermediate_queue
@@ -130,6 +130,61 @@ class TestIntermediateQueue(RQTestCase):
             job.delete()
             intermediate_queue.cleanup(worker, self.queue)
             self.assertEqual(intermediate_queue.get_job_ids(), [])
+
+    def test_multi_queue_claim_keeps_jobs_recoverable_before_start(self):
+        first_queue = Queue('first', connection=self.connection)
+        queues = [first_queue, self.queue]
+        worker = Worker(queues, connection=self.connection)
+
+        for mark_execution in (False, True):
+            with self.subTest(mark_execution=mark_execution):
+                job = self.queue.enqueue(say_hello)
+                result = Queue.dequeue_any(queues, timeout=None, connection=self.connection)
+                assert result is not None
+                claimed, queue = result
+                self.assertEqual(claimed.id, job.id)
+                self.assertEqual(queue, self.queue)
+
+                if mark_execution:
+                    execution = worker.prepare_execution(claimed)
+                    cutoff = datetime.now(tz=timezone.utc).timestamp()
+                    registry = queue.started_job_registry
+                    self.connection.zadd(registry.key, {execution.composite_key: cutoff - 1})
+                    registry.cleanup(timestamp=cutoff)
+
+                self.intermediate_queue.cleanup(worker, queue)
+                first_seen_key = self.intermediate_queue.get_first_seen_key(job.id)
+                first_seen = datetime.now(tz=timezone.utc) - timedelta(minutes=2)
+                self.connection.set(first_seen_key, first_seen.timestamp(), ex=10)
+                self.intermediate_queue.cleanup(worker, queue)
+
+                self.assertEqual(job.get_status(), JobStatus.FAILED)
+                self.assertIn(job.id, queue.failed_job_registry)
+
+    def test_multi_queue_worker_acknowledges_claim_when_job_starts(self):
+        first_queue = Queue('first', connection=self.connection)
+        job = self.queue.enqueue(say_hello)
+        worker = SimpleWorker([first_queue, self.queue], connection=self.connection)
+
+        worker.work(burst=True)
+
+        self.assertEqual(job.get_status(), JobStatus.FINISHED)
+        self.assertNotIn(job.id, self.intermediate_queue.get_job_ids())
+
+    def test_blocking_multi_queue_worker_does_not_acknowledge_another_claim(self):
+        first_queue = Queue('first', connection=self.connection)
+        queues = [first_queue, self.queue]
+        job = self.queue.enqueue(say_hello)
+        Queue.dequeue_any(queues, timeout=None, connection=self.connection)
+        self.queue.push_job_id(job.id)
+        result = Queue.dequeue_any(queues, timeout=1, connection=self.connection)
+        assert result is not None
+        claimed, queue = result
+
+        SimpleWorker(queues, connection=self.connection).execute_job(claimed, queue)
+
+        self.assertEqual(job.get_status(), JobStatus.FINISHED)
+        self.assertEqual(self.intermediate_queue.get_job_ids(), [job.id])
 
     def test_cleanup_intermediate_queue(self):
         """Ensure jobs stuck in the intermediate queue are cleaned up."""
