@@ -5,13 +5,14 @@ from redis import WatchError
 from redis.client import Pipeline
 
 from rq.exceptions import InvalidJobOperation
-from rq.executions import Execution
+from rq.executions import Execution, ExecutionRegistry
 from rq.job import Job, JobStatus, Retry
 from rq.queue import Queue
 from rq.rate_limit import RateLimit, RateLimitRegistry, release_slot
 from rq.registry import ScheduledJobRegistry, StartedJobRegistry
 from rq.repeat import Repeat
 from rq.scheduler import RQScheduler
+from rq.utils import now
 from rq.worker import SimpleWorker
 from tests import RQTestCase
 from tests.fixtures import CustomJob, div_by_zero, returns_retry, returns_retry_with_delay, say_hello
@@ -138,6 +139,33 @@ class TestRateLimitRegistry(RQTestCase):
         self._add_to_rate_limited('job3', timestamp=3)
         self.assertEqual(self.rate_limit_registry.get_rate_limited_job_ids(), ['job1', 'job2', 'job3'])
 
+    def test_subsecond_waiters_are_promoted_in_enqueue_order(self):
+        """Distinct enqueue times within a second must not be ordered by job ID."""
+        job_ids = ['job-z', 'job-m', 'job-a']
+        for job_id in job_ids:
+            job = Job.create(
+                func='tests.fixtures.say_hello',
+                id=job_id,
+                connection=self.connection,
+                origin='default',
+                status=JobStatus.RATE_LIMITED,
+            )
+            job.save()
+        enqueue_times = [
+            datetime(2026, 11, 22, 12, 0, 0, microsecond, timezone.utc) for microsecond in (100000, 200000, 300000)
+        ]
+        with (
+            mock.patch('rq.utils.now', side_effect=enqueue_times),
+            mock.patch('rq.rate_limit.now', side_effect=enqueue_times),
+        ):
+            for job_id in job_ids:
+                self._add_to_rate_limited(job_id)
+
+        self.assertEqual(self.rate_limit_registry.get_rate_limited_job_ids(), job_ids)
+        self.assertEqual(self.rate_limit_registry.acquire_and_enqueue(concurrency=2), job_ids[:2])
+        self.assertEqual(self.queue.job_ids, job_ids[:2])
+        self.assertEqual(self.rate_limit_registry.get_rate_limited_job_ids(), job_ids[2:])
+
     def test_acquire_and_enqueue(self):
         """acquire_and_enqueue enqueues a rate_limited job when capacity is available,
         returns [] when at capacity or no rate_limited jobs."""
@@ -223,15 +251,15 @@ class TestRateLimitRegistry(RQTestCase):
         self.assertIn(job2.id, self.rate_limit_registry.get_allowed_job_ids())
 
     def test_cancel_rate_limited_job(self):
-        """cancel removes a rate_limited job without affecting allowed set."""
+        """cancel removes a rate_limited job. It holds no slot, so nothing is promoted, even into a spare slot."""
         self.connection.zadd(self.rate_limit_registry.allowed_key, {'allowed1': 1})
         self._add_to_rate_limited('rate_limited1')
+        waiting_job = self._make_job(status=JobStatus.RATE_LIMITED)
+        self._add_to_rate_limited(waiting_job.id)
 
-        result = self.rate_limit_registry.cancel('rate_limited1')
+        self.rate_limit_registry.cancel('rate_limited1')
 
-        self.assertEqual(result, [])
-        self.assertIn('allowed1', self.rate_limit_registry.get_allowed_job_ids())
-        self.assertEqual(self.rate_limit_registry.get_rate_limited_job_count(), 0)
+        self.assertEqual(self.rate_limit_registry.get_rate_limited_job_ids(), [waiting_job.id])
 
     def test_cancel_nonexistent_job(self):
         """cancel is a no-op for jobs not in any set."""
@@ -683,9 +711,8 @@ class TestRateLimitEnqueue(RQTestCase):
         self.assertEqual(waiting_job.get_status(), JobStatus.QUEUED)
         self.assertEqual(registry.get_allowed_job_ids(), [waiting_job.id])
 
-    def test_aborted_immediate_repeat_still_repeats_on_its_slot(self):
-        """If the success transaction aborts after scheduling the last immediate repeat, the
-        retry schedules it again, and the repeat keeps the slot as it would without the abort."""
+    def test_release_after_aborted_immediate_repeat(self):
+        """An aborted success transaction preserves the repeat and its rate limit slot."""
         rate_limit = RateLimit(key='test', concurrency=1)
         job = self.queue.enqueue(say_hello, rate_limit=rate_limit, result_ttl=0, repeat=Repeat(times=1))
         waiting_job = self.queue.enqueue(say_hello, rate_limit=rate_limit)
@@ -706,11 +733,19 @@ class TestRateLimitEnqueue(RQTestCase):
             SimpleWorker([self.queue], connection=self.connection).work(max_jobs=1)
 
         self.assertEqual(calls['n'], 1)
-        self.assertEqual(Job.fetch(job.id, connection=self.connection).repeats_left, 0)
+        job.refresh()
+        self.assertEqual(job.repeats_left, 0)
+        self.assertEqual(job.get_status(), JobStatus.QUEUED)
         self.assertEqual(self.queue.get_job_ids(), [job.id])
         self.assertEqual(waiting_job.get_status(), JobStatus.RATE_LIMITED)
         registry = RateLimitRegistry(key='test', connection=self.connection)
         self.assertEqual(registry.get_allowed_job_ids(), [job.id])
+
+        SimpleWorker([self.queue], connection=self.connection).work(max_jobs=1)
+
+        self.assertFalse(self.connection.exists(job.key))
+        self.assertEqual(waiting_job.get_status(), JobStatus.QUEUED)
+        self.assertEqual(registry.get_allowed_job_ids(), [waiting_job.id])
 
     def test_release_on_failure(self):
         """Failing a rate-limited job releases capacity and enqueues the next rate_limited job."""
@@ -813,6 +848,66 @@ class TestRateLimitEnqueue(RQTestCase):
         self.assertIn(job3.id, registry.get_allowed_job_ids())
         self.assertEqual(job3.get_status(), JobStatus.QUEUED)
 
+    def _start_rate_limited_job(self) -> tuple[SimpleWorker, Job, Execution, Job]:
+        """Start a job that holds the only slot, with a second job waiting for it.
+
+        Returns the worker, the horse's copy of the started job, its execution and the waiting job.
+        """
+        rate_limit = RateLimit(key='test', concurrency=1)
+        started_job = self.queue.enqueue(say_hello, rate_limit=rate_limit)
+        waiting_job = self.queue.enqueue(say_hello, rate_limit=rate_limit)
+        worker = SimpleWorker([self.queue], connection=self.connection)
+        execution = worker.prepare_execution(started_job)
+        worker.prepare_job_execution(started_job)
+        return worker, started_job, execution, waiting_job
+
+    def test_cancel_started_job_keeps_slot_until_finished(self) -> None:
+        """If a started job is canceled, it keeps its slot, even through cleanup, until its horse finishes."""
+        worker, started_job, execution, waiting_job = self._start_rate_limited_job()
+        registry = RateLimitRegistry(key='test', connection=self.connection)
+
+        Job.fetch(started_job.id, connection=self.connection).cancel()
+        registry.cleanup()
+        self.assertEqual(registry.get_allowed_job_ids(), [started_job.id])
+
+        started_job.ended_at = now()
+        worker.handle_job_success(started_job, self.queue, StartedJobRegistry(connection=self.connection), execution)
+        self.assertEqual(registry.get_allowed_job_ids(), [waiting_job.id])
+
+    def test_delete_started_job_keeps_slot_until_finished(self) -> None:
+        """If a started job is deleted, it keeps its slot, even through cleanup, until its horse finishes."""
+        worker, started_job, execution, waiting_job = self._start_rate_limited_job()
+        registry = RateLimitRegistry(key='test', connection=self.connection)
+
+        Job.fetch(started_job.id, connection=self.connection).delete()
+        registry.cleanup()
+        self.assertEqual(registry.get_allowed_job_ids(), [started_job.id])
+
+        started_job.ended_at = now()
+        worker.handle_job_success(started_job, self.queue, StartedJobRegistry(connection=self.connection), execution)
+        self.assertEqual(registry.get_allowed_job_ids(), [waiting_job.id])
+
+    def test_delete_started_job_with_pipeline_keeps_slot(self) -> None:
+        """If a started job is deleted via a pipeline, it keeps its slot, even through cleanup."""
+        _, started_job, _, _ = self._start_rate_limited_job()
+        registry = RateLimitRegistry(key='test', connection=self.connection)
+
+        pipe = self.connection.pipeline()
+        Job.fetch(started_job.id, connection=self.connection).delete(pipeline=pipe)
+        pipe.execute()
+        registry.cleanup()
+        self.assertEqual(registry.get_allowed_job_ids(), [started_job.id])
+
+    def test_cancel_started_job_frees_slot_after_execution_expires(self) -> None:
+        """If a canceled job's execution expires (e.g. its worker died), cleanup frees its slot."""
+        _, started_job, execution, waiting_job = self._start_rate_limited_job()
+        registry = RateLimitRegistry(key='test', connection=self.connection)
+
+        Job.fetch(started_job.id, connection=self.connection).cancel()
+        self.connection.zadd(ExecutionRegistry(started_job.id, connection=self.connection).key, {execution.id: 1})
+        registry.cleanup()
+        self.assertEqual(registry.get_allowed_job_ids(), [waiting_job.id])
+
     def test_cancel_with_pipeline_is_disallowed(self):
         """Canceling a rate-limited job with a caller-owned pipeline is forbidden: promotion
         could only run after the caller's EXEC, leaving a freed slot with nobody promoted
@@ -831,9 +926,8 @@ class TestRateLimitEnqueue(RQTestCase):
         self.assertNotEqual(job1.get_status(refresh=True), JobStatus.CANCELED)
 
     def test_delete_with_pipeline_removes_from_registry(self):
-        """Deleting via a caller-owned pipeline buffers the rate-limit removal into the
-        transaction (no in-transaction promotion). A deleted rate_limited job is dropped and
-        cannot be resurrected; the freed slot is promoted by later cleanup."""
+        """Deleting via a caller-owned pipeline drops a rate_limited job, so it cannot be
+        resurrected. A deleted allowed job keeps its slot until cleanup releases it."""
         rate_limit = RateLimit(key='test', concurrency=1)
 
         job1 = self.queue.enqueue(say_hello, rate_limit=rate_limit)  # allowed
@@ -848,18 +942,15 @@ class TestRateLimitEnqueue(RQTestCase):
         self.assertNotIn(job2.id, registry.get_rate_limited_job_ids())
         self.assertIn(job1.id, registry.get_allowed_job_ids())
 
-        # Delete the allowed job via a pipeline → dropped from allowed on EXEC, but the
-        # rate_limited job is not promoted inside the caller transaction.
+        # Delete the allowed job via a pipeline → it keeps its slot until cleanup.
         pipe = self.connection.pipeline()
         job1.delete(pipeline=pipe)
         pipe.execute()
-        self.assertNotIn(job1.id, registry.get_allowed_job_ids())
-        self.assertEqual(registry.get_allowed_job_count(), 0)
-        self.assertIn(job3.id, registry.get_rate_limited_job_ids())
+        self.assertEqual(registry.get_allowed_job_ids(), [job1.id])
 
-        # Maintenance cleanup promotes job3 — not the deleted job2 — proving job2 is gone.
+        # Cleanup releases job1's slot and promotes job3 — not the deleted job2 — proving job2 is gone.
         registry.cleanup()
-        self.assertIn(job3.id, registry.get_allowed_job_ids())
+        self.assertEqual(registry.get_allowed_job_ids(), [job3.id])
         self.assertEqual(job3.get_status(), JobStatus.QUEUED)
 
     def test_enqueue_with_pipeline_is_rejected(self):

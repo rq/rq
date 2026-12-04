@@ -421,8 +421,8 @@ rq worker -w rq.worker.RandomWorker q1 q2 q3
 ### SpawnWorker
 _New in version 2.2.0._
 
-The `SpawnWorker` uses `os.spawn()` instead of `os.fork()` to run jobs. This is useful in environments
-where `fork()` is not available, like Windows or newer versions of MacOS.
+`SpawnWorker` uses `os.posix_spawn()` to avoid unsafe forking on platforms such as macOS.
+It requires POSIX; use `SimpleWorker` on Windows.
 
 Usage:
 ```python
@@ -443,7 +443,7 @@ The main differences between these workers are:
 - SimpleWorker: No process forking, simpler but less isolated execution. Also no periodic heartbeats during job executions.
 - RoundRobinWorker: Fair scheduling across queues
 - RandomWorker: Random queue selection for load balancing
-- SpawnWorker: Windows compatibility using spawn() instead of fork()
+- SpawnWorker: Spawns instead of forking, for platforms where `fork()` is unsafe
 
 Choose the appropriate worker type based on your needs for job isolation, queue scheduling, and platform compatibility.
 
@@ -582,5 +582,6 @@ Options:
 * `-S` or `--serializer <serializer>`: accepts the shorthand `json` or `pickle`, or a dotted import path. Defaults to `rq.serializers.PickleSerializer`.
 * `-P` or `--path <path>`: multiple import paths are supported (e.g `rq worker --path foo --path bar`).
 * `-j` or `--job-class <path.to.Job>`: defaults to `rq.job.Job`.
+* `--queue-class <path.to.Queue>`: defaults to `rq.Queue`.
 * `--exception-handler`: path to exception handler class. Multiple exception handlers are supported (e.g `rq worker-pool --exception-handler 'path.to.my.ErrorHandler' --exception-handler 'another.ErrorHandler'`).
 * `-c` or `--config <module>`: module containing RQ settings, in the same format as [`rq worker`](#using-a-config-file). `rq worker-pool` honors the connection settings (`REDIS_URL`, `REDIS_HOST`, `SENTINEL`, etc.), `QUEUES` and `DICT_CONFIG`. Command line arguments take precedence over settings read from the config file.

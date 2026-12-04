@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from .job import Retry
 
 from .callbacks import Callback, execute_failure_callback, execute_success_callback
-from .defaults import DEFAULT_RESULT_TTL
+from .defaults import DEFAULT_RESULT_TTL, RQ_KEY_PREFIX
 from .dependency import Dependency
 from .exceptions import DequeueTimeout, NoSuchJobError
 from .intermediate_queue import IntermediateQueue
@@ -107,8 +107,8 @@ class Queue:
     job_class: type[Job] = Job
     death_penalty_class: type[BaseDeathPenalty] = UnixSignalDeathPenalty
     DEFAULT_TIMEOUT: int = 180  # Default timeout seconds.
-    redis_queue_namespace_prefix: str = 'rq:queue:'
-    redis_queues_keys: str = 'rq:queues'
+    redis_queue_namespace_prefix: str = RQ_KEY_PREFIX + ':queue:'
+    redis_queues_keys: str = RQ_KEY_PREFIX + ':queues'
 
     @classmethod
     def all(
@@ -268,7 +268,7 @@ class Queue:
     @property
     def registry_cleaning_key(self):
         """Redis key used to indicate this queue has been cleaned."""
-        return f'rq:clean_registries:{self.name}'
+        return f'{RQ_KEY_PREFIX}:clean_registries:{self.name}'
 
     @property
     def scheduler_pid(self) -> int | None:
@@ -306,8 +306,11 @@ class Queue:
         Returns:
             script (...): The Lua Script is called.
         """
+        from .results import Result
+
         script = f"""
             local prefix = "{self.job_class.redis_job_namespace_prefix}"
+            local result_prefix = "{Result.get_key('')}"
             local q = KEYS[1]
             local count = 0
             while true do
@@ -317,7 +320,7 @@ class Queue:
                 end
 
                 -- Delete the relevant keys
-                redis.call("del", prefix..job_id)
+                redis.call("del", prefix..job_id, result_prefix..job_id)
                 redis.call("del", prefix..job_id..":dependents")
                 count = count + 1
             end
@@ -404,6 +407,8 @@ class Queue:
     def get_job_ids(self, offset: int = 0, length: int = -1) -> list[str]:
         """Returns a slice of job IDs in the queue.
 
+        A length of 0 returns an empty list.
+
         Args:
             offset (int, optional): The offset. Defaults to 0.
             length (int, optional): The slice length. Defaults to -1 (last element).
@@ -411,6 +416,9 @@ class Queue:
         Returns:
             _type_: _description_
         """
+        if length == 0:
+            return []
+
         start = offset
         if length >= 0:
             end = offset + (length - 1)
@@ -596,7 +604,6 @@ class Queue:
                 None. Callable is deprecated.
             webhooks (Optional[Sequence[Webhook]], optional): Webhooks to send on matching terminal job statuses.
                 Defaults to None.
-            pipeline (Optional[Pipeline], optional): The Redis Pipeline. Defaults to None.
             group_id (Optional[str], optional): A group ID that the job is being added to. Defaults to None.
 
         Raises:
@@ -688,8 +695,13 @@ class Queue:
 
                     pipe.multi()
 
+                    # As in Job.dependencies_are_met(), a failed dependency is met if the job allows failures
+                    met_statuses = [JobStatus.FINISHED]
+                    if job.allow_dependency_failures:
+                        met_statuses.append(JobStatus.FAILED)
+
                     for dependency in dependencies:
-                        if dependency.get_status(refresh=False) != JobStatus.FINISHED:
+                        if dependency.get_status(refresh=False) not in met_statuses:
                             # NOTE: If the following code changes local variables, those values probably have
                             # to be set back to their original values in the handling of WatchError below!
                             job.set_status(JobStatus.DEFERRED, pipeline=pipe)
@@ -881,16 +893,12 @@ class Queue:
         to represent the delayed function calls and enqueues them.
 
         Args:
-            job_datas (List['EnqueueData']): A List of job data
+            job_datas (Iterable[EnqueueData]): An iterable of job data
             pipeline (Optional[Pipeline], optional): The Redis Pipeline. Defaults to None.
 
         Returns:
             List[Job]: A list of enqueued jobs
         """
-        pipe = pipeline if pipeline is not None else self.connection.pipeline()
-
-        # Add Queue key set
-        pipe.sadd(self.redis_queues_keys, self.key)
 
         jobs_without_dependencies = []
         jobs_with_unmet_dependencies = []
@@ -919,8 +927,27 @@ class Queue:
                 'repeat': job_data.repeat,
             }
 
+        # Partition in one pass so that job_datas can be a one-shot iterable.
+        job_datas_without_dependencies = []
+        job_datas_with_dependencies = []
+        job_ids = set()
+        for job_data in job_datas:
+            # Two entries with the same job_id would be saved to the same key, losing one of them
+            if job_data.job_id is not None:
+                if job_data.job_id in job_ids:
+                    raise ValueError(f"Job ID '{job_data.job_id}' appears more than once in enqueue_many()")
+                job_ids.add(job_data.job_id)
+            if job_data.depends_on:
+                job_datas_with_dependencies.append(job_data)
+            else:
+                job_datas_without_dependencies.append(job_data)
+
+        pipe = pipeline if pipeline is not None else self.connection.pipeline()
+
+        # Add Queue key set
+        pipe.sadd(self.redis_queues_keys, self.key)
+
         # Enqueue jobs without dependencies
-        job_datas_without_dependencies = [job_data for job_data in job_datas if not job_data.depends_on]
         if job_datas_without_dependencies:
             jobs_without_dependencies = [
                 self._enqueue_job(
@@ -933,7 +960,6 @@ class Queue:
             if pipeline is None:
                 pipe.execute()
 
-        job_datas_with_dependencies = [job_data for job_data in job_datas if job_data.depends_on]
         if job_datas_with_dependencies:
             # Save all jobs with dependencies as deferred
             jobs_with_dependencies = [
@@ -946,13 +972,21 @@ class Queue:
                 pipe.execute()
 
             # Enqueue the jobs whose dependencies have been met
+            at_front_job_ids = {
+                job.id
+                for job, job_data in zip(jobs_with_dependencies, job_datas_with_dependencies)
+                if job_data.at_front
+            }
             jobs_with_met_dependencies, jobs_with_unmet_dependencies = Dependency.get_jobs_with_met_dependencies(
                 jobs_with_dependencies, pipeline=pipe
             )
             jobs_with_met_dependencies = [
-                self._enqueue_job(job, pipeline=pipe, at_front=job.enqueue_at_front)
+                self._enqueue_job(job, pipeline=pipe, at_front=job.enqueue_at_front or job.id in at_front_job_ids)
                 for job in jobs_with_met_dependencies
             ]
+            # As in setup_dependencies(), deferred jobs expire after their ttl
+            for job in jobs_with_unmet_dependencies:
+                job.cleanup(ttl=job.ttl, pipeline=pipe)
             if pipeline is None:
                 pipe.execute()
 
@@ -1468,7 +1502,7 @@ class Queue:
             execute_failure_callback(job, self.death_penalty_class, *sys.exc_info())
             job.send_webhooks(JobStatus.FAILED, exc_string=exc_string)
         else:
-            execute_success_callback(job, self.death_penalty_class, job.return_value())
+            execute_success_callback(job, self.death_penalty_class, job._result)
             job.send_webhooks(JobStatus.FINISHED)
 
         return job

@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from redis import WatchError
 
-from .defaults import CALLBACK_TIMEOUT, UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
+from .defaults import CALLBACK_TIMEOUT, RQ_KEY_PREFIX, UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
 from .types import FailureCallbackType, SuccessCallbackType
 
 if TYPE_CHECKING:
@@ -108,10 +108,13 @@ class Dependency:
                 Defaults to False.
         """
         dependent_jobs = ensure_job_list(jobs)
-        if not all(isinstance(job, Job) or isinstance(job, str) for job in dependent_jobs if job):
-            raise ValueError('jobs: must contain objects of type Job and/or strings representing Job ids')
-        elif len(dependent_jobs) < 1:
+        if not dependent_jobs:
             raise ValueError('jobs: cannot be empty.')
+        for job in dependent_jobs:
+            if not isinstance(job, (Job, str)):
+                raise ValueError(
+                    f'jobs: must contain objects of type Job and/or strings representing Job ids, not {type(job)}'
+                )
 
         self.dependencies = dependent_jobs
         self.allow_failure = allow_failure
@@ -174,7 +177,7 @@ class Job:
     """A Job is just a convenient datastructure to pass around job (meta) data."""
 
     _dependency: Job | None
-    redis_job_namespace_prefix = 'rq:job:'
+    redis_job_namespace_prefix = RQ_KEY_PREFIX + ':job:'
 
     def __init__(self, id: str | None = None, connection: Redis | None = None, serializer=None):
         # Manually check for the presence of the connection argument to preserve
@@ -216,6 +219,8 @@ class Job:
         self._status: JobStatus = JobStatus.CREATED
         self._dependency_ids: list[str] = []
         self.meta: dict[str, Any] = {}
+        # Stored meta that could not be deserialized here, kept so a save writes it back unchanged.
+        self._unreadable_meta: bytes | None = None
         self.serializer = resolve_serializer(serializer)
         # Tracks remaining retries for exception-based retry. Set to retry.max when a job
         # is enqueued with retry=Retry(...) via queue.enqueue(). Decremented each time
@@ -399,7 +404,7 @@ class Job:
         return job
 
     def get_position(self) -> int | None:
-        """Get's the job's position on the queue
+        """Gets the job's position on the queue
 
         Returns:
             position (Optional[int]): The position
@@ -446,7 +451,7 @@ class Job:
         connection.hset(self.key, 'status', self._status)
 
     def get_meta(self, refresh: bool = True) -> dict:
-        """Get's the metadata for a Job, an arbitrary dictionary.
+        """Gets the metadata for a Job, an arbitrary dictionary.
 
         Args:
             refresh (bool, optional): Whether to refresh. Defaults to True.
@@ -1039,10 +1044,12 @@ class Job:
         self.allow_dependency_failures = bool(int(allow_failures)) if allow_failures else None
         self.enqueue_at_front = bool(int(obj['enqueue_at_front'])) if 'enqueue_at_front' in obj else None
         self.ttl = int(obj['ttl']) if obj.get('ttl') else None
+        self._unreadable_meta = None
         try:
             self.meta = self.serializer.loads(obj['meta']) if obj.get('meta') else {}
         except Exception:  # depends on the serializer
             self.meta = {'unserialized': obj.get('meta', {})}
+            self._unreadable_meta = obj['meta']
 
         self.number_of_retries = int(obj['number_of_retries']) if obj.get('number_of_retries') else None
         self.retries_left = int(obj['retries_left']) if obj.get('retries_left') else None
@@ -1158,7 +1165,7 @@ class Job:
             obj['dependency_id'] = self._dependency_ids[0]  # for backwards compatibility
             obj['dependency_ids'] = json.dumps(self._dependency_ids)
         if self.meta and include_meta:
-            obj['meta'] = self.serializer.dumps(self.meta)
+            obj['meta'] = self._serialize_meta()
         if self.ttl:
             obj['ttl'] = self.ttl
 
@@ -1195,8 +1202,16 @@ class Job:
 
     def save_meta(self):
         """Stores job meta from the job instance to the corresponding Redis key."""
-        meta = self.serializer.dumps(self.meta)
+        meta = self._serialize_meta()
         self.connection.hset(self.key, 'meta', meta)
+
+    def _serialize_meta(self) -> bytes:
+        # If this process could not deserialize the stored meta and it is still the
+        # placeholder holding those bytes, write the bytes back instead of the placeholder.
+        is_placeholder = len(self.meta) == 1 and self.meta.get('unserialized') is self._unreadable_meta
+        if is_placeholder and self._unreadable_meta is not None:
+            return self._unreadable_meta
+        return self.serializer.dumps(self.meta)
 
     def cancel(
         self,
@@ -1401,7 +1416,7 @@ class Job:
             registry.remove(self, pipeline=pipeline)
 
     def delete(self, pipeline: Pipeline | None = None, remove_from_queue: bool = True, delete_dependents: bool = False):
-        """Cancels the job and deletes the job hash from Redis. Jobs depending
+        """Cancels the job and deletes its hash and execution results from Redis. Jobs depending
         on this job can optionally be deleted as well.
 
         Args:
@@ -1409,27 +1424,32 @@ class Job:
             remove_from_queue (bool, optional): Whether the job should be removed from the queue. Defaults to True.
             delete_dependents (bool, optional): Whether job dependents should also be deleted. Defaults to False.
         """
+        from .results import Result
+
         connection = pipeline if pipeline is not None else self.connection
 
         self._remove_from_registries(pipeline=pipeline, remove_from_queue=remove_from_queue)
 
         if delete_dependents:
             self.delete_dependents(pipeline=pipeline)
-        self.execution_registry.delete(job=self, pipeline=connection)  # type: ignore
+        if not self.has_rate_limit:
+            # If a rate-limited job is still running (has a live execution), we don't delete the execution.
+            # Deleting it could free the job's slot and enqueue another job, going over the allowed concurrency.
+            self.execution_registry.delete(job=self, pipeline=connection)  # type: ignore
         if self.group_id:
             from .group import Group
 
             group = Group.fetch(self.group_id, self.connection)
             group.delete_job(self.id, pipeline=pipeline)
 
-        connection.delete(self.key, self.dependents_key, self.dependencies_key)
+        connection.delete(self.key, self.dependents_key, self.dependencies_key, Result.get_key(self.id))
 
         if self.has_rate_limit:
             from .rate_limit import RateLimitRegistry
 
-            # No-pipeline: remove + promote immediately (after the hash delete above).
-            # Caller-owned pipeline: buffer the ZREMs into the caller's transaction without
-            # promoting — the next release/acquire or maintenance cleanup promotes.
+            # No-pipeline: if the job has no live execution, release its slot and promote immediately.
+            # Caller-owned pipeline: only drop it from rate_limited; its slot is released and
+            # waiting jobs promoted by the horse's release or maintenance cleanup.
             RateLimitRegistry.from_job(self).cancel(self.id, pipeline=pipeline)
 
     def delete_dependents(self, pipeline: Pipeline | None = None):
@@ -1721,6 +1741,7 @@ class Job:
         )
         retry_interval = Retry.get_interval(self.number_of_retries or 0, retry.intervals)
         self.number_of_retries = 1 if not self.number_of_retries else self.number_of_retries + 1
+        self.enqueue_at_front_on_retry = self.enqueue_at_front_on_retry or retry.enqueue_at_front
         if retry_interval:
             scheduled_datetime = now() + timedelta(seconds=retry_interval)
             self.set_status(JobStatus.SCHEDULED)
@@ -1732,7 +1753,7 @@ class Job:
                 retry.max - (self.number_of_retries or 0),
             )
         else:
-            queue._enqueue_job(self, pipeline=pipeline)
+            queue._enqueue_job(self, pipeline=pipeline, at_front=self.enqueue_at_front_on_retry)
             self.log.info(
                 'Job %s: enqueued for retry, %s remaining',
                 self.id,
@@ -1919,10 +1940,10 @@ class Retry:
                 raise ValueError('interval: negative numbers are not allowed')
             intervals = [interval]
         elif isinstance(interval, Iterable):
-            for i in interval:
+            intervals = list(interval)
+            for i in intervals:
                 if i < 0:
                     raise ValueError('interval: negative numbers are not allowed')
-            intervals = list(interval)
 
         self.max = max
         self.intervals = intervals

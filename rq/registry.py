@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import calendar
 import logging
-import time
 import warnings
 from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 
 from redis.exceptions import WatchError
@@ -14,7 +13,7 @@ from rq.serializers import resolve_serializer
 
 from .callbacks import execute_failure_callback
 from .connections import get_connection_kwargs
-from .defaults import DEFAULT_FAILURE_TTL
+from .defaults import DEFAULT_FAILURE_TTL, FORMAT_KEY_PREFIX
 from .exceptions import AbandonedJobError, InvalidJobOperation, NoSuchJobError
 from .job import Job, JobStatus
 from .job_lifecycle import call_exception_handlers, record_job_failure
@@ -43,7 +42,7 @@ class BaseRegistry:
 
     job_class = Job
     death_penalty_class = UnixSignalDeathPenalty
-    key_template = 'rq:registry:{0}'
+    key_template = FORMAT_KEY_PREFIX + ':registry:{0}'
     connection: Redis
 
     def __init__(
@@ -185,13 +184,19 @@ class BaseRegistry:
         """Returns Queue object associated with this registry."""
         return Queue(self.name, connection=self.connection, serializer=self.serializer)
 
-    def get_expiration_time(self, job: Job) -> datetime:
+    def get_expiration_time(self, job: Job) -> datetime | None:
         """Returns job's expiration time.
 
         Args:
             job (Job): The Job to get the expiration
+
+        Returns:
+            datetime (Optional[datetime]): The expiration time, or None if the job never expires
         """
         score = self.connection.zscore(self.key, job.id)
+        # A TTL of -1 is stored as +inf, or as -1 in FailedJobRegistry
+        if score is not None and (score < 0 or score == float('inf')):
+            return None
         return datetime.fromtimestamp(score, timezone.utc)  # type: ignore[arg-type]
 
     def requeue(self, job_or_id: Job | str, at_front: bool = False) -> Job:
@@ -264,7 +269,7 @@ class StartedJobRegistry(BaseRegistry):
     Each entry is a {job_id}:{execution_id}
     """
 
-    key_template = 'rq:wip:{0}'
+    key_template = FORMAT_KEY_PREFIX + ':wip:{0}'
 
     def cleanup(self, timestamp: float | None = None, exception_handlers: list | None = None):
         """Handles abandoned jobs whose execution expired before `timestamp`.
@@ -433,8 +438,15 @@ class StartedJobRegistry(BaseRegistry):
             job (Job): The Job to remove from the registry
             pipeline (Optional['Pipeline']): The Redis Pipeline. Defaults to None.
         """
+        from .executions import Execution
+
         connection = pipeline if pipeline is not None else self.connection
-        execution_ids = [execution.composite_key for execution in job.get_executions()]
+        # Build composite keys from the registry's IDs. Do not fetch the executions: a hash
+        # can have expired or lack fields, and only the key is needed here.
+        execution_ids = [
+            Execution(id=execution_id, job_id=job.id, connection=self.connection).composite_key
+            for execution_id in job.execution_registry.get_execution_ids()
+        ]
         if execution_ids:
             connection.zrem(self.key, *execution_ids)
 
@@ -445,7 +457,7 @@ class FinishedJobRegistry(BaseRegistry):
     registry after they have successfully completed for monitoring purposes.
     """
 
-    key_template = 'rq:finished:{0}'
+    key_template = FORMAT_KEY_PREFIX + ':finished:{0}'
 
     def cleanup(self, timestamp: float | None = None, exception_handlers: list | None = None):
         """Remove expired jobs from registry.
@@ -463,7 +475,7 @@ class FailedJobRegistry(BaseRegistry):
     Registry of containing failed jobs.
     """
 
-    key_template = 'rq:failed:{0}'
+    key_template = FORMAT_KEY_PREFIX + ':failed:{0}'
 
     def cleanup(self, timestamp: float | None = None, exception_handlers: list | None = None):
         """Remove expired jobs from registry.
@@ -509,7 +521,7 @@ class DeferredJobRegistry(BaseRegistry):
     Registry of deferred jobs (waiting for another job to finish).
     """
 
-    key_template = 'rq:deferred:{0}'
+    key_template = FORMAT_KEY_PREFIX + ':deferred:{0}'
 
     def cleanup(self, timestamp: float | None = None, exception_handlers: list | None = None):
         """Deferred jobs don't expire based on time, so cleanup is a no-op."""
@@ -531,7 +543,7 @@ class ReadyJobRegistry(BaseRegistry):
     maintenance cleanup picks them up.
     """
 
-    key_template = 'rq:ready:{0}'
+    key_template = FORMAT_KEY_PREFIX + ':ready:{0}'
 
     def cleanup(self, timestamp: float | None = None, exception_handlers: list | None = None) -> list[Job]:
         """Recover any jobs that were left in the registry by enqueuing them onto the queue."""
@@ -630,7 +642,7 @@ class ScheduledJobRegistry(BaseRegistry):
     Registry of scheduled jobs.
     """
 
-    key_template = 'rq:scheduled:{0}'
+    key_template = FORMAT_KEY_PREFIX + ':scheduled:{0}'
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -644,13 +656,13 @@ class ScheduledJobRegistry(BaseRegistry):
         Adds job to registry, scored by its execution time (in UTC).
         If datetime has no tzinfo, it will assume local timezone.
         """
-        # If datetime has no timezone, assume server's local timezone
+        # If datetime has no timezone, assume server's local timezone (with that date's DST offset)
         if not scheduled_datetime.tzinfo:
-            tz = timezone(timedelta(seconds=-(time.timezone if time.daylight == 0 else time.altzone)))
-            scheduled_datetime = scheduled_datetime.replace(tzinfo=tz)
+            scheduled_datetime = scheduled_datetime.astimezone()
 
         timestamp = calendar.timegm(scheduled_datetime.utctimetuple())
-        return self.connection.zadd(self.key, {job.id: timestamp})
+        connection = pipeline if pipeline is not None else self.connection
+        return connection.zadd(self.key, {job.id: timestamp})
 
     def remove_jobs(self, timestamp: int | None = None, pipeline: Pipeline | None = None):
         """Remove jobs whose timestamp is in the past from registry.
@@ -667,7 +679,7 @@ class ScheduledJobRegistry(BaseRegistry):
         return connection.zremrangebyscore(self.key, 0, score)
 
     def get_jobs_to_schedule(self, timestamp: int | None = None, chunk_size: int = 1000) -> list[str]:
-        """Get's a list of job IDs that should be scheduled.
+        """Gets a list of job IDs that should be scheduled.
 
         Args:
             timestamp (Optional[int]): _description_. Defaults to None.
@@ -705,7 +717,7 @@ class ScheduledJobRegistry(BaseRegistry):
 
 
 class CanceledJobRegistry(BaseRegistry):
-    key_template = 'rq:canceled:{0}'
+    key_template = FORMAT_KEY_PREFIX + ':canceled:{0}'
 
     def get_expired_job_ids(self, timestamp: float | None = None):
         raise NotImplementedError

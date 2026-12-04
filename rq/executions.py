@@ -12,11 +12,12 @@ if TYPE_CHECKING:
 
     from .worker.base import BaseWorker
 
+from .defaults import FORMAT_KEY_PREFIX, RQ_KEY_PREFIX
 from .job import Job
 from .registry import BaseRegistry, StartedJobRegistry
 from .utils import as_text, current_timestamp, now, parse_composite_key
 
-WORKER_EXECUTIONS_KEY_TEMPLATE = 'rq:worker:{0}:executions'
+WORKER_EXECUTIONS_KEY_TEMPLATE = FORMAT_KEY_PREFIX + ':worker:{0}:executions'
 
 
 class Execution:
@@ -42,7 +43,7 @@ class Execution:
 
     @property
     def key(self) -> str:
-        return f'rq:execution:{self.composite_key}'
+        return f'{RQ_KEY_PREFIX}:execution:{self.composite_key}'
 
     @property
     def job(self) -> Job:
@@ -133,7 +134,9 @@ class Execution:
         """Update execution heartbeat."""
         # TODO: worker heartbeat should be tied to execution heartbeat
         self.last_heartbeat = now()
-        pipeline.hset(self.key, 'last_heartbeat', self.last_heartbeat.timestamp())
+        # Write every field, not only last_heartbeat. If the hash expired while the execution is
+        # still running, this recreates a complete record that Execution.fetch() can read.
+        pipeline.hset(self.key, mapping=self.serialize())
         pipeline.expire(self.key, ttl)
         started_job_registry.add_execution(self, ttl=ttl, pipeline=pipeline, xx=True)
         ExecutionRegistry(job_id=self.job_id, connection=pipeline).add(
@@ -146,7 +149,7 @@ class ExecutionRegistry(BaseRegistry):
     Each job has its own execution registry.
     """
 
-    key_template = 'rq:executions:{0}'
+    key_template = FORMAT_KEY_PREFIX + ':executions:{0}'
 
     def __init__(self, job_id: str, connection: Redis):
         self.connection = connection
@@ -200,9 +203,15 @@ class ExecutionRegistry(BaseRegistry):
         return executions
 
     def delete(self, job: Job, pipeline: Pipeline):
-        """Delete the registry."""
-        executions = self.get_executions()
-        for execution in executions:
+        """Delete the registry and its executions.
+
+        An execution hash can expire before its registry entry, or be recreated by a late
+        heartbeat without all of its fields. Deletion must not depend on reading it, so only
+        worker_name is read, and only to clean up the worker's execution index.
+        """
+        for execution_id in self.get_execution_ids():
+            execution = Execution(id=execution_id, job_id=self.job_id, connection=self.connection)
+            execution.worker_name = as_text(self.connection.hget(execution.key, 'worker_name') or b'')
             execution.delete(pipeline=pipeline, job=job)
         pipeline.delete(self.key)
 

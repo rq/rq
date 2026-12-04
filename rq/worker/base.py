@@ -26,8 +26,6 @@ if TYPE_CHECKING:
     from redis import Redis
     from redis.client import Pipeline, PubSub, PubSubWorkerThread
 
-from contextlib import suppress
-
 import redis.exceptions
 
 from .. import worker_registration
@@ -40,6 +38,7 @@ from ..defaults import (
     DEFAULT_MAINTENANCE_TASK_INTERVAL,
     DEFAULT_RESULT_TTL,
     DEFAULT_WORKER_TTL,
+    RQ_KEY_PREFIX,
 )
 from ..exceptions import DequeueTimeout, DeserializationError, StopRequested
 from ..executions import WORKER_EXECUTIONS_KEY_TEMPLATE, Execution, cleanup_execution, prepare_execution
@@ -116,7 +115,7 @@ class WorkerStatus(str, Enum):
 
 
 class BaseWorker:
-    redis_worker_namespace_prefix = 'rq:worker:'
+    redis_worker_namespace_prefix = RQ_KEY_PREFIX + ':worker:'
     redis_workers_keys = worker_registration.REDIS_WORKER_KEYS
     death_penalty_class = get_default_death_penalty_class()
     queue_class = Queue
@@ -250,6 +249,7 @@ class BaseWorker:
             self.push_exc_handler(exception_handlers)
 
     def _set_ip_address(self, connection: Redis) -> None:
+        """Set the worker's IP address from CLIENT INFO, falling back to CLIENT LIST."""
         try:
             connection.client_setname(self.name)
         except redis.exceptions.ResponseError:
@@ -258,19 +258,26 @@ class BaseWorker:
             return
 
         try:
+            self.ip_address = str(connection.client_info()['addr'])
+        except (redis.exceptions.ResponseError, KeyError):
+            # CLIENT INFO needs Redis 6.2, and redis-py < 6.3 fails to parse replies that omit
+            # integer fields (seen with Redis Enterprise). CLIENT LIST works in both cases.
+            self.ip_address = self._ip_address_from_client_list(connection)
+
+    def _ip_address_from_client_list(self, connection: Redis) -> str:
+        """Get this worker's own address from CLIENT LIST, or 'unknown' when unsupported."""
+        try:
             client_addresses = [
                 client['addr'] for client in connection.client_list() if client.get('name') == self.name
             ]
         except redis.exceptions.ResponseError:
             warnings.warn('CLIENT LIST command not supported, setting ip_address to unknown', Warning)
-            self.ip_address = 'unknown'
-            return
+            return 'unknown'
 
-        if client_addresses:
-            self.ip_address = client_addresses[0]
-        else:
+        if not client_addresses:
             warnings.warn('CLIENT LIST command not supported, setting ip_address to unknown', Warning)
-            self.ip_address = 'unknown'
+            return 'unknown'
+        return client_addresses[0]
 
     @classmethod
     def find_by_key(
@@ -483,6 +490,17 @@ class BaseWorker:
                 queue.release_maintenance_lock()
         self.last_cleaned_at = now()
 
+    def clean_group_registries(self):
+        """Runs maintenance on group registries. Groups are shared by every
+        queue, so one lock covers all workers. The lock expires just before
+        the next maintenance tick so that tick can take it."""
+        # If there are multiple workers running, we only want 1 worker
+        # to run clean_registries().
+        lock_timeout = max(int(self.maintenance_interval) - 1, 1)
+        if Group.acquire_maintenance_lock(self.connection, lock_timeout):
+            self.log.info('Worker %s: cleaning group registries', self.name)
+            Group.clean_registries(connection=self.connection)
+
     def get_redis_server_version(self):
         """Return Redis server version of connection"""
         if not self.redis_server_version:
@@ -553,8 +571,6 @@ class BaseWorker:
             if self.scheduler:
                 self.stop_scheduler()
         else:
-            if self.scheduler:
-                self.stop_scheduler()
             raise StopRequested()
 
     def request_force_stop(self, signum: int, frame: FrameType | None):
@@ -766,8 +782,6 @@ class BaseWorker:
                     execution_started_at=execution_started_at,
                     execution_ended_at=execution_ended_at,
                 )
-                with suppress(redis.exceptions.ConnectionError):
-                    pipeline.execute()
 
             self.increment_failed_job_count(pipeline)
             if job.started_at and job.ended_at:
@@ -781,21 +795,30 @@ class BaseWorker:
 
             try:
                 pipeline.execute()
-                # Send webhooks once the failure is persisted, and before enqueue_dependents
-                # so an exception there can't skip them. send_webhooks never raises.
+            except Exception:
+                # Log instead of raising; the failure may not be persisted, so skip follow-up actions.
+                self.log.exception('Worker %s: failed to persist failure of job %s', self.name, job.id)
+            else:
+                # Send webhooks once the failure is persisted. send_webhooks never raises.
                 if not retry and not job_is_stopped:
                     job.send_webhooks(JobStatus.FAILED, exc_string=exc_string)
                 if should_enqueue_dependents:
-                    queue.enqueue_dependents(job)
-                release_slot(job)
-            except Exception as e:
-                # Log instead of raising if Redis is down or enqueueing dependents fails.
-                self.log.error(
-                    'Worker %s: exception during pipeline execute or enqueue_dependents for job %s: %s',
-                    self.name,
-                    job.id,
-                    e,
-                )
+                    self._enqueue_dependents_safely(queue, job)
+                self._release_slot_safely(job)
+
+    def _enqueue_dependents_safely(self, queue: Queue, job: Job) -> None:
+        """Enqueue dependents after the failure commits, logging errors so slot release still runs."""
+        try:
+            queue.enqueue_dependents(job)
+        except Exception:
+            self.log.exception('Worker %s: failed to enqueue dependents of job %s', self.name, job.id)
+
+    def _release_slot_safely(self, job: Job) -> None:
+        """Release the job's rate limit slot, logging errors; maintenance frees any leaked slot."""
+        try:
+            release_slot(job)
+        except Exception:
+            self.log.exception('Worker %s: failed to release rate limit slot of job %s', self.name, job.id)
 
     def get_current_job_id(self) -> str | None:
         """Job id of one of this worker's active executions, `None` when idle.
@@ -911,6 +934,8 @@ class BaseWorker:
             date_format=date_format,
             log_format=log_format,
             serializer=self.serializer,
+            job_class=self.job_class,
+            queue_class=self.queue_class,
         )
         self.scheduler.acquire_locks()
         if self.scheduler.acquired_locks:
@@ -1058,7 +1083,7 @@ class BaseWorker:
             if self.scheduler and (not self.scheduler._process or not self.scheduler._process.is_alive()):
                 self.scheduler.acquire_locks(auto_start=True)
         self.clean_registries()
-        Group.clean_registries(connection=self.connection)
+        self.clean_group_registries()
 
     def _pubsub_exception_handler(self, exc: Exception, pubsub: PubSub, pubsub_thread: PubSubWorkerThread) -> None:
         """
@@ -1096,7 +1121,7 @@ class BaseWorker:
         )
 
     def get_heartbeat_ttl(self, job: Job, working_time: float = 0.0) -> int:
-        """Get's the TTL for the next heartbeat.
+        """Gets the TTL for the next heartbeat.
 
         Args:
             job (Job): The Job
@@ -1183,7 +1208,7 @@ class BaseWorker:
                     idle_time_left = math.ceil(max_idle_time - idle_for)
                     if idle_time_left <= 0:
                         break
-            except redis.exceptions.ConnectionError as conn_err:
+            except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError) as conn_err:
                 self.log.error(
                     'Worker %s: could not connect to Redis instance: %s retrying in %d seconds...',
                     self.name,
@@ -1226,8 +1251,9 @@ class BaseWorker:
 
     def maintain_heartbeats(self, job: Job, execution: Execution):
         """Updates worker, execution and job's last heartbeat fields."""
+        worker_ttl = self.job_monitoring_interval + 60
         with self.connection.pipeline() as pipeline:
-            self.heartbeat(self.job_monitoring_interval + 60, pipeline=pipeline)
+            self.heartbeat(worker_ttl, pipeline=pipeline)
             working_time = (now() - job.started_at).total_seconds() if job.started_at else 0.0
             ttl = int(self.get_heartbeat_ttl(job, working_time=working_time))
 
@@ -1252,9 +1278,11 @@ class BaseWorker:
                 pipeline.delete(job.key)
 
             # like above, check if the worker's hash expired before `self.heartbeat` was able to
-            # update the expiration
+            # update the expiration. The hash can expire again before this pipeline runs, so the
+            # recreated hash needs its own TTL or it never expires.
             if results[0] == 1:
                 pipeline.hset(self.key, mapping=self.serialize())
+                pipeline.expire(self.key, worker_ttl)
 
             pipeline.execute()
 
@@ -1433,18 +1461,13 @@ class BaseWorker:
 
                 try:
                     pipeline.execute()
-                    # Send webhooks before enqueue_dependents so an exception there can't skip them.
-                    # No exception was raised, so exc_string is empty.
+                except Exception:
+                    self.log.exception('Worker %s: failed to persist failure of job %s', self.name, job.id)
+                else:
+                    # The job returned Retry, so there is no exception traceback.
                     job.send_webhooks(JobStatus.FAILED, exc_string='')
-                    queue.enqueue_dependents(job)
-                    release_slot(job)
-                except Exception as e:
-                    self.log.error(
-                        'Worker %s: exception during pipeline execute or enqueue_dependents for job %s: %s',
-                        self.name,
-                        job.id,
-                        e,
-                    )
+                    self._enqueue_dependents_safely(queue, job)
+                    self._release_slot_safely(job)
             return
 
         with self.connection.pipeline() as pipeline:
@@ -1494,8 +1517,9 @@ class BaseWorker:
         """
         self.log.debug('Worker %s: handling successful execution of job %s', self.name, job.id)
 
-        repeats_left = job.repeats_left
         with self.connection.pipeline() as pipeline:
+            repeats_left = job.repeats_left
+            repeat_intervals = job.repeat_intervals
             while True:
                 try:
                     # execute() raises WatchError if a dependent is added after
@@ -1569,8 +1593,8 @@ class BaseWorker:
                     self.log.debug('Worker %s: finished handling successful execution of job %s', self.name, job.id)
                     return True
                 except redis.exceptions.WatchError:
-                    # Repeat.schedule() decremented repeats_left for the aborted attempt.
                     job.repeats_left = repeats_left
+                    job.repeat_intervals = repeat_intervals
                     continue
 
     @staticmethod
@@ -1713,7 +1737,7 @@ class BaseWorker:
         After fork()'ing, always assure we are generating random sequences
         that are different from the worker.
 
-        os._exit() is the way to exit from childs after a fork(), in
+        os._exit() is the way to exit from child processes after a fork(), in
         contrast to the regular sys.exit()
         """
         random.seed()
