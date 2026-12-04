@@ -95,6 +95,8 @@ class Execution:
         execution = cls(id=id, job_id=job.id, connection=job.connection, worker_name=worker_name)
         execution._job = job
         execution.save(ttl=ttl, pipeline=pipeline)
+        # Marks this as the job's current execution, so an earlier one can tell it was replaced.
+        pipeline.hset(job.key, 'execution_id', id)
         ExecutionRegistry(job_id=job.id, connection=pipeline).add(execution=execution, ttl=ttl, pipeline=pipeline)
         job.started_job_registry.add_execution(execution, pipeline=pipeline, ttl=ttl, xx=False)
         if worker_name:

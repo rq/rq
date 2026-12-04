@@ -1480,7 +1480,8 @@ class BaseWorker:
         transaction is retried on `WatchError` when the job's dependents change.
 
         If `StartedJobRegistry.cleanup` has already reclaimed this execution (its lease
-        expired), the job belongs to whoever runs it next, so it is left untouched.
+        expired), the job belongs to whoever runs it next, so it is left untouched. The same
+        goes for a job that was deleted while it ran.
 
         Args:
             job (Job): The job that was successful.
@@ -1489,10 +1490,11 @@ class BaseWorker:
             execution (Execution): The execution that ran the job.
 
         Returns:
-            bool: False if the execution had been reclaimed and the job was not settled.
+            bool: False if the execution had been reclaimed or the job deleted, and the job was not settled.
         """
         self.log.debug('Worker %s: handling successful execution of job %s', self.name, job.id)
 
+        repeats_left = job.repeats_left
         with self.connection.pipeline() as pipeline:
             while True:
                 try:
@@ -1567,28 +1569,31 @@ class BaseWorker:
                     self.log.debug('Worker %s: finished handling successful execution of job %s', self.name, job.id)
                     return True
                 except redis.exceptions.WatchError:
+                    # Repeat.schedule() decremented repeats_left for the aborted attempt.
+                    job.repeats_left = repeats_left
                     continue
 
     @staticmethod
     def _execution_was_reclaimed(
         connection: Redis | Pipeline, registry: StartedJobRegistry, job: Job, execution: Execution
     ) -> bool:
-        """True if StartedJobRegistry.cleanup handed the job on after this execution's lease expired."""
+        """True if this execution no longer owns the job, e.g. StartedJobRegistry.cleanup handed it on."""
         if connection.zscore(registry.key, execution.composite_key) is not None:
             return False
-        # cancel(), stop and delete() also drop the entry. They leave the job to this execution
-        # only while no other worker has started it since.
-        status, worker_name = cast('list[bytes | None]', connection.hmget(job.key, ['status', 'worker_name']))
+        # cancel() and stop also drop the entry. They leave the job to this execution only while
+        # no other execution has started it since. A job without a status was deleted, or is a
+        # hash that a late heartbeat recreated, so there is nothing left to settle.
+        status, execution_id = cast('list[bytes | None]', connection.hmget(job.key, ['status', 'execution_id']))
         if status is None:
-            return False
+            return True
         if JobStatus(as_text(status)) not in (JobStatus.CANCELED, JobStatus.STOPPED):
             return True
-        return bool(execution.worker_name) and as_text(worker_name or b'') != execution.worker_name
+        return as_text(execution_id or b'') != execution.id
 
     def _discard_reclaimed_execution(self, job: Job, execution: Execution) -> None:
-        """Drops this worker's record of an execution that cleanup has already reclaimed."""
+        """Drops this worker's record of an execution that no longer owns its job."""
         self.log.warning(
-            'Worker %s: execution %s of job %s was reclaimed after its lease expired; not settling the job',
+            'Worker %s: execution %s of job %s no longer owns the job (reclaimed or deleted); not settling it',
             self.name,
             execution.id,
             job.id,

@@ -969,11 +969,11 @@ class TestStartedJobRegistry(RQTestCase):
         job.started_at = now()
         return job, execution
 
-    def _reclaim(self, job, execution):
+    def _reclaim(self, job, execution, name=None):
         """Expire the execution's lease, run the cleanup every worker does, and let worker B take the job."""
         self.connection.zadd(self.registry.key, {execution.composite_key: 1}, xx=True)
         self.registry.cleanup()
-        worker_b = SimpleWorker([self.queue], connection=self.connection)
+        worker_b = SimpleWorker([self.queue], connection=self.connection, name=name)
         return self._start(worker_b)
 
     def test_a_reclaimed_job_ignores_its_previous_execution(self):
@@ -1042,6 +1042,46 @@ class TestStartedJobRegistry(RQTestCase):
         self.assertIs(settled, False)
         self.assertEqual(Job.fetch(job.id, connection=self.connection).get_status(), JobStatus.CANCELED)
         self.assertNotIn(job.id, FinishedJobRegistry(connection=self.connection))
+
+    def test_canceling_the_new_execution_under_the_same_worker_name_does_not_let_the_old_one_settle(self):
+        """A worker that outlives its key can share a name with the next one, so ownership follows the execution."""
+        self.queue.enqueue(say_hello, retry=Retry(max=1))
+        worker_a = SimpleWorker([self.queue], connection=self.connection)
+        job, execution_a = self._start(worker_a)
+        job_b, _execution_b = self._reclaim(job, execution_a, name=worker_a.name)
+        job_b.cancel()
+
+        worker_a.handle_execution_ended(job, self.queue, job.success_callback_timeout)
+        settled = worker_a.handle_job_success(
+            job=job, queue=self.queue, started_job_registry=self.registry, execution=execution_a
+        )
+
+        self.assertIs(settled, False)
+        self.assertEqual(Job.fetch(job.id, connection=self.connection).get_status(), JobStatus.CANCELED)
+        self.assertNotIn(job.id, FinishedJobRegistry(connection=self.connection))
+
+    def test_a_reclaimed_execution_does_not_revive_a_job_deleted_after_finishing(self):
+        """After the job finishes elsewhere with result_ttl=0, a late heartbeat leaves a hash with no status."""
+        self.queue.enqueue(say_hello, retry=Retry(max=1), result_ttl=0)
+        worker_a = SimpleWorker([self.queue], connection=self.connection)
+        job, execution_a = self._start(worker_a)
+        job_b, execution_b = self._reclaim(job, execution_a)
+
+        worker_b = SimpleWorker([self.queue], connection=self.connection)
+        worker_b.handle_execution_ended(job_b, self.queue, job_b.success_callback_timeout)
+        worker_b.handle_job_success(
+            job=job_b, queue=self.queue, started_job_registry=self.registry, execution=execution_b
+        )
+        self.assertFalse(self.connection.exists(job.key))
+        job.heartbeat(now(), 60)
+
+        # Worker A wakes up and reports its attempt as failed, with a retry left on its copy of the job.
+        worker_a.handle_execution_ended(job, self.queue, job.failure_callback_timeout)
+        worker_a.handle_job_failure(job, self.queue, started_job_registry=self.registry, execution=execution_a)
+
+        self.assertNotIn(job.id, self.queue.get_job_ids())
+        self.assertNotIn(job.id, FailedJobRegistry(connection=self.connection))
+        self.assertIsNone(self.connection.hget(job.key, 'status'))
 
     def test_a_current_execution_still_settles_the_job(self):
         self.queue.enqueue(say_hello)
