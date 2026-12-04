@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from redis import WatchError
@@ -8,7 +8,7 @@ from rq.exceptions import InvalidJobOperation
 from rq.executions import Execution, ExecutionRegistry
 from rq.job import Job, JobStatus, Retry
 from rq.queue import Queue
-from rq.rate_limit import RateLimit, RateLimitRegistry, release_slot
+from rq.rate_limit import RateLimit, RateLimitMode, RateLimitRegistry, release_slot
 from rq.registry import ScheduledJobRegistry, StartedJobRegistry
 from rq.repeat import Repeat
 from rq.scheduler import RQScheduler
@@ -26,6 +26,7 @@ class TestRateLimit(RQTestCase):
         rl = RateLimit(key='test', concurrency=2)
         self.assertEqual(rl.key, 'test')
         self.assertEqual(rl.concurrency, 2)
+        self.assertEqual(rl.mode, RateLimitMode.CONCURRENCY)
 
     def test_empty_key_raises(self):
         """RateLimit raises ValueError for empty key."""
@@ -41,6 +42,34 @@ class TestRateLimit(RQTestCase):
         with self.assertRaises(ValueError):
             RateLimit(key='test', concurrency=1.5)
 
+    def test_throttle_mode(self):
+        """Throttle mode derives a whole-microsecond interval, rounded up."""
+        rate_limit = RateLimit('test', max=10, duration=1)
+        self.assertEqual(rate_limit.mode, RateLimitMode.THROTTLE)
+        self.assertIsNone(rate_limit.concurrency)
+        self.assertEqual(rate_limit.interval_us, 100_000)
+        self.assertEqual(RateLimit('test', max=3, duration=timedelta(seconds=1)).interval_us, 333_334)
+
+        self.assertEqual(RateLimit('test', max=1, duration=0.1).interval_us, 100_000)
+        # 0.75 µs rounds to 1 µs
+        self.assertEqual(RateLimit('test', max=1, duration=0.75e-6).interval_us, 1)
+
+    def test_invalid_throttle_mode_raises(self):
+        """Mixed modes, booleans and out-of-range durations raise ValueError."""
+        with self.assertRaises(ValueError):
+            RateLimit('test', concurrency=2, max=10, duration=1)
+        with self.assertRaises(ValueError):
+            RateLimit('test', max=True, duration=1)
+        with self.assertRaises(ValueError):
+            RateLimit('test', max=1, duration=True)
+        with self.assertRaises(ValueError):
+            RateLimit('test', max=10, duration=-1)
+        # 0.4 µs rounds to 0
+        with self.assertRaises(ValueError):
+            RateLimit('test', max=1, duration=0.4e-6)
+        with self.assertRaises(ValueError):
+            RateLimit('test', max=1, duration=timedelta(microseconds=2**52))
+
 
 class TestRateLimitJob(RQTestCase):
     """Test rate limit fields on Job."""
@@ -50,22 +79,32 @@ class TestRateLimitJob(RQTestCase):
         job = Job.create(func='tests.fixtures.say_hello', connection=self.connection)
         job.rate_limit_key = 'my_key'
         job.rate_limit_concurrency = 3
+        job.rate_limit_interval_us = 333_334
         job.save()
 
         fetched = Job.fetch(job.id, connection=self.connection)
         self.assertEqual(fetched.rate_limit_key, 'my_key')
         self.assertEqual(fetched.rate_limit_concurrency, 3)
+        self.assertEqual(fetched.rate_limit_interval_us, 333_334)
 
     def test_has_rate_limit(self):
-        """has_rate_limit returns True only when both fields are set."""
+        """Predicates distinguish concurrency, time and no rate limit."""
         job = Job.create(func='tests.fixtures.say_hello', connection=self.connection)
-        self.assertFalse(job.has_rate_limit)
-
         job.rate_limit_key = 'key'
         self.assertFalse(job.has_rate_limit)
+        self.assertFalse(job.has_concurrency_rate_limit)
+        self.assertFalse(job.has_throttle_rate_limit)
 
         job.rate_limit_concurrency = 2
         self.assertTrue(job.has_rate_limit)
+        self.assertTrue(job.has_concurrency_rate_limit)
+        self.assertFalse(job.has_throttle_rate_limit)
+
+        job.rate_limit_concurrency = None
+        job.rate_limit_interval_us = 100_000
+        self.assertTrue(job.has_rate_limit)
+        self.assertFalse(job.has_concurrency_rate_limit)
+        self.assertTrue(job.has_throttle_rate_limit)
 
     def test_release_slot(self):
         """A rate-limited job releases its slot unless queued or started, returning the promoted job ids."""
@@ -548,6 +587,18 @@ class TestRateLimitEnqueue(RQTestCase):
 
         # Only the first 2 jobs should be in the queue
         self.assertEqual(len(self.queue.job_ids), 2)
+
+    def test_throttle_rate_limit_copied_to_job(self):
+        """create_job copies the throttle config; enqueue refuses it rather than skipping reservation."""
+        rate_limit = RateLimit(key='test', max=3, duration=1)
+
+        job = self.queue.create_job(say_hello, rate_limit=rate_limit)
+        self.assertTrue(job.has_throttle_rate_limit)
+        self.assertEqual(job.rate_limit_interval_us, 333_334)
+
+        with self.assertRaises(NotImplementedError):
+            self.queue.enqueue(say_hello, rate_limit=rate_limit)
+        self.assertEqual(self.queue.job_ids, [])
 
     def test_enqueue_at_front_promotes_to_queue_front(self):
         """at_front promotes a rate-limited job to the front of its queue; the default is the back."""

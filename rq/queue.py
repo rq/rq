@@ -662,6 +662,7 @@ class Queue:
         if rate_limit:
             job.rate_limit_key = rate_limit.key
             job.rate_limit_concurrency = rate_limit.concurrency
+            job.rate_limit_interval_us = rate_limit.interval_us
 
         return job
 
@@ -1277,7 +1278,7 @@ class Queue:
             raise ValueError('unique=True requires an explicit job_id')
         if unique and job._dependency_ids:
             raise ValueError('unique=True is not supported with job dependencies')
-        if unique and job.has_rate_limit:
+        if unique and job.has_concurrency_rate_limit:
             raise ValueError('unique=True is not supported with rate-limited jobs')
         if job.has_rate_limit and not self._is_async:
             raise ValueError('rate_limit is not supported on synchronous queues (is_async=False)')
@@ -1285,6 +1286,9 @@ class Queue:
         # job on that pipeline would overwrite the promoted status.
         if job.has_rate_limit and pipeline is not None:
             raise ValueError('rate-limited jobs cannot be enqueued with a pipeline')
+        # Raise instead of enqueueing without reservation until the throttle path exists.
+        if job.has_throttle_rate_limit:
+            raise NotImplementedError('throttle rate limits are not supported yet')
 
         job.origin = self.name
         job = self.setup_dependencies(job, pipeline=pipeline)
@@ -1295,7 +1299,7 @@ class Queue:
             pipe.execute()
         # If we do not depend on an unfinished job, enqueue the job.
         if job.get_status(refresh=False) != JobStatus.DEFERRED:
-            if job.has_rate_limit:
+            if job.has_concurrency_rate_limit:
                 return self._enqueue_rate_limited_job(job, pipeline=pipeline, at_front=at_front)
             return self._enqueue_job(job, pipeline=pipeline, at_front=at_front, unique=unique)
         return job

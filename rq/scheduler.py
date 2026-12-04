@@ -264,7 +264,7 @@ class RQScheduler:
             for job_id, job in zip(job_ids, jobs):
                 if job is None:
                     missing_job_ids.append(job_id)
-                elif job.has_rate_limit:
+                elif job.has_concurrency_rate_limit:
                     jobs_with_rate_limit.append(job)
                 else:
                     normal_jobs.append(job)

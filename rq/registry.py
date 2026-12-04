@@ -227,7 +227,7 @@ class BaseRegistry:
         job.started_at = None
         job.ended_at = None
         job._exc_info = ''  # TODO: this should be removed
-        if job.has_rate_limit:
+        if job.has_concurrency_rate_limit:
             # Requeued jobs must reacquire capacity.
             job.enqueue_at_front = at_front
             return queue._enqueue_rate_limited_job(job)
@@ -621,7 +621,7 @@ class ReadyJobRegistry(BaseRegistry):
 
                     pipe.multi()
                     self.remove(job, pipeline=pipe)
-                    if job.has_rate_limit:
+                    if job.has_concurrency_rate_limit:
                         # Rate-limited dependents wait for a slot instead of going straight onto the queue.
                         queue._enqueue_rate_limited_job(job, pipeline=pipe)
                     else:
