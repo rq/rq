@@ -47,7 +47,7 @@ from ..job import Job, JobStatus, Retry
 from ..job_lifecycle import call_exception_handlers, format_exc_info
 from ..logutils import blue, green, setup_loghandlers
 from ..queue import Queue
-from ..rate_limit import release_slot
+from ..rate_limit import RateLimitRegistry, release_slot
 from ..registry import StartedJobRegistry, clean_registries
 from ..results import Result
 from ..scheduler import RQScheduler
@@ -1625,6 +1625,10 @@ class BaseWorker:
         with self.connection.pipeline() as pipeline:
             self.cleanup_execution(job, pipeline=pipeline, execution=execution)
             pipeline.execute()
+        if job.has_rate_limit:
+            # A job deleted while it ran keeps its slot until its execution ends. The stale check
+            # leaves the slot alone if another execution holds the job or has already released it.
+            RateLimitRegistry.from_job(job).release_stale_and_enqueue(job.id)
 
     def handle_execution_ended(self, job: Job, queue: Queue, heartbeat_ttl: int):
         """Called after job has finished execution."""
