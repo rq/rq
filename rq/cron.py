@@ -313,7 +313,8 @@ class CronScheduler:
         self.config_file: str = ''
         self.created_at: datetime = now()
         self.serializer = resolve_serializer(serializer)
-        self.job_class: type[Job] = job_class if job_class else Job
+        # None keeps the job class the queue class declares
+        self.job_class: type[Job] | None = job_class
         self.queue_class: type[Queue] = queue_class if queue_class else Queue
 
         self.log: logging.Logger = logging.getLogger(__name__)

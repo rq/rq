@@ -165,6 +165,23 @@ class TestCronScheduler(RQTestCase):
         self.assertIsInstance(job, CustomJob)
         self.assertEqual(list(job.args), ['Cron'])
 
+    def test_enqueue_jobs_keeps_queue_class_job_class(self):
+        """Without a job_class, cron jobs use the job class the queue class declares"""
+
+        class QueueWithCustomJob(CustomQueue):
+            job_class = CustomJob
+
+        scheduler = CronScheduler(connection=self.connection, queue_class=QueueWithCustomJob)
+        cron_job = scheduler.register(func=say_hello, queue_name=self.queue_name, interval=60)
+
+        job = cron_job.enqueue(
+            self.connection,
+            queue_class=scheduler.queue_class,
+            job_class=scheduler.job_class,
+            serializer=scheduler.serializer,
+        )
+        self.assertIsInstance(job, CustomJob)
+
     @patch('rq.cron.now')
     def test_calculate_sleep_interval(self, mock_now):
         """Tests calculate_sleep_interval across various explicit scenarios."""
