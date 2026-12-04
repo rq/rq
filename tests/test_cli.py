@@ -1072,6 +1072,36 @@ class CronCLITestCase(CLITestCase):
             mock_cron.load_config_from_file.assert_called_once_with(self.cron_config_path)
             mock_cron.start.assert_called_once()
 
+    def test_cron_passes_serializer_job_class_and_queue_class(self):
+        """rq cron --serializer --job-class --queue-class reach the CronScheduler"""
+        runner = CliRunner()
+        mock_cron = MagicMock()
+
+        with patch('rq.cli.cli_cron.CronScheduler', return_value=mock_cron) as mock_cron_class:
+            mock_cron.start.side_effect = lambda: None
+
+            result = runner.invoke(
+                main,
+                [
+                    'cron',
+                    self.cron_config_path,
+                    '-u',
+                    self.redis_url,
+                    '--serializer',
+                    'rq.serializers.JSONSerializer',
+                    '--job-class',
+                    'tests.fixtures.CustomJob',
+                    '--queue-class',
+                    'tests.fixtures.CustomQueue',
+                ],
+            )
+
+            self.assert_normal_execution(result)
+            call_kwargs = mock_cron_class.call_args[1]
+            self.assertEqual(call_kwargs['serializer'], 'rq.serializers.JSONSerializer')
+            self.assertIs(call_kwargs['job_class'], CustomJob)
+            self.assertIs(call_kwargs['queue_class'], CustomQueue)
+
     def test_cron_execution_with_url(self):
         """Verify that the Redis URL (-u option) is correctly parsed and used"""
         runner = CliRunner()

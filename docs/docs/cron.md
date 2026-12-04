@@ -252,6 +252,16 @@ except KeyboardInterrupt:
     print("Shutting down cron scheduler...")
 ```
 
+If your workers use a custom serializer, job class or queue class, give the scheduler the same ones so the
+workers can read the jobs it enqueues (`rq cron` passes its `--serializer`, `--job-class` and `--queue-class`
+options here):
+
+```python
+from rq.serializers import JSONSerializer
+
+cron = CronScheduler(connection=redis_conn, serializer=JSONSerializer, job_class=MyJob, queue_class=MyQueue)
+```
+
 ## Monitoring Schedulers
 
 _New in version 2.6._
