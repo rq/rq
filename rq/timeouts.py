@@ -82,13 +82,17 @@ class TimerDeathPenalty(BaseDeathPenalty):
         super().__init__(timeout, exception, **kwargs)
         self._target_thread_id = threading.current_thread().ident
         self._timer = None
+        self._fired = False
 
-        # Monkey-patch exception with the message ahead of time
-        # since PyThreadState_SetAsyncExc can only take a class
-        def init_with_message(self, *args, **kwargs):  # noqa
-            super(exception, self).__init__(f'Task exceeded maximum timeout value ({timeout} seconds)')
-
-        self._exception.__init__ = init_with_message
+    def __exit__(self, type, value, traceback):
+        suppress = super().__exit__(type, value, traceback)
+        # PyThreadState_SetAsyncExc can only inject a class, so the raised
+        # instance has no message until the with-block exits.
+        # Only the penalty whose timer fired names its timeout, so an inner
+        # penalty doesn't relabel an exception raised by an outer one.
+        if self._fired and isinstance(value, self._exception) and not value.args:
+            value.args = (f'Task exceeded maximum timeout value ({self._timeout} seconds)',)
+        return suppress
 
     def new_timer(self):
         """Returns a new timer since timers can only be used once."""
@@ -99,6 +103,7 @@ class TimerDeathPenalty(BaseDeathPenalty):
 
         Reference http://docs.python.org/c-api/init.html#PyThreadState_SetAsyncExc for more info.
         """
+        self._fired = True
         ret = ctypes.pythonapi.PyThreadState_SetAsyncExc(
             ctypes.c_long(self._target_thread_id), ctypes.py_object(self._exception)
         )
@@ -112,6 +117,7 @@ class TimerDeathPenalty(BaseDeathPenalty):
         """Starts the timer."""
         if self._timeout <= 0:
             return
+        self._fired = False
         self._timer = self.new_timer()
         self._timer.start()
 
