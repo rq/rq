@@ -190,13 +190,17 @@ class BaseRegistry:
         Args:
             job (Job): The Job to get the expiration
 
+        Raises:
+            NoSuchJobError: If the job is not in this registry
+
         Returns:
             datetime (Optional[datetime]): The expiration time, or None if the job never expires
-                or is not in this registry
         """
         score = self.connection.zscore(self.key, job.id)
+        if score is None:
+            raise NoSuchJobError(f'Job {job.id} is not in {self.key}')
         # A TTL of -1 is stored as +inf, or as -1 in FailedJobRegistry
-        if score is None or score < 0 or score == float('inf'):
+        if score < 0 or score == float('inf'):
             return None
         return datetime.fromtimestamp(score, timezone.utc)
 
