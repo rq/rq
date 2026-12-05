@@ -11,6 +11,7 @@ from redis.exceptions import WatchError
 
 from rq.serializers import resolve_serializer
 
+from . import throttle
 from .callbacks import execute_failure_callback
 from .connections import get_connection_kwargs
 from .defaults import DEFAULT_FAILURE_TTL, FORMAT_KEY_PREFIX
@@ -584,8 +585,8 @@ class ReadyJobRegistry(BaseRegistry):
         duplicate enqueues at the cost of occasionally conceding a contended job.
 
         For each id, the job is read under WATCH:
-          - if the job no longer exists or its status is no longer READY_TO_ENQUEUE,
-            remove the stale entry inside the watched transaction;
+          - if the job no longer exists, belongs to another queue or its status is no longer
+            READY_TO_ENQUEUE, remove the stale entry inside the watched transaction;
           - otherwise remove from the registry and enqueue atomically. A throttled job is
             reserved first and returned queued or scheduled; if the reservation is rejected
             it stays in the registry and isn't returned.
@@ -614,7 +615,11 @@ class ReadyJobRegistry(BaseRegistry):
                     if job_data:
                         job = self.job_class(job_id, connection=self.connection, serializer=self.serializer)
                         job.restore(job_data)
-                    if job is None or job.get_status(refresh=False) != JobStatus.READY_TO_ENQUEUE:
+                    if (
+                        job is None
+                        or job.origin != self.name
+                        or job.get_status(refresh=False) != JobStatus.READY_TO_ENQUEUE
+                    ):
                         pipe.multi()
                         self.remove(job_id, pipeline=pipe)
                         pipe.execute()
@@ -622,7 +627,7 @@ class ReadyJobRegistry(BaseRegistry):
 
                     if job.has_throttle_rate_limit:
                         # Rejected reservations remain ready for cleanup.
-                        if not RateLimitRegistry.from_job(job).reserve_and_promote_ready(job, queue, pipe):
+                        if not throttle.enqueue_ready_job(queue, job, pipe):
                             continue
                     else:
                         pipe.multi()

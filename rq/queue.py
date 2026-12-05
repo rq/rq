@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
     from .job import Retry
 
+from . import throttle
 from .callbacks import Callback, execute_failure_callback, execute_success_callback
 from .defaults import DEFAULT_RESULT_TTL, RQ_KEY_PREFIX
 from .dependency import Dependency
@@ -1181,7 +1182,7 @@ class Queue:
             kwargs,
             webhooks,
         ) = Queue.parse_args(f, *args, **kwargs)
-        # A single TAT can't take an out-of-order future reservation.
+        # A throttle's single next eligible time can't take an out-of-order future reservation.
         if rate_limit and rate_limit.mode == RateLimitMode.THROTTLE:
             raise ValueError('enqueue_at and enqueue_in are not supported with throttle rate limits')
         job = self.create_job(
@@ -1305,16 +1306,16 @@ class Queue:
         job = self.setup_dependencies(job, pipeline=pipeline)
         is_deferred = job.get_status(refresh=False) == JobStatus.DEFERRED
         # The throttle script registers the queue itself.
-        if is_deferred or not job.has_throttle_rate_limit:
-            pipe = pipeline if pipeline is not None else self.connection.pipeline()
-            pipe.sadd(self.redis_queues_keys, self.key)
-            if pipeline is None:
-                pipe.execute()
+        if job.has_throttle_rate_limit and not is_deferred:
+            return self._enqueue_throttled_job(job)
+        # Add Queue key set
+        pipe = pipeline if pipeline is not None else self.connection.pipeline()
+        pipe.sadd(self.redis_queues_keys, self.key)
+        if pipeline is None:
+            pipe.execute()
         # If we do not depend on an unfinished job, enqueue the job.
         if is_deferred:
             return job
-        if job.has_throttle_rate_limit:
-            return self._enqueue_throttled_job(job)
         if job.has_concurrency_rate_limit:
             return self._enqueue_rate_limited_job(job, pipeline=pipeline, at_front=at_front)
         return self._enqueue_job(job, pipeline=pipeline, at_front=at_front, unique=unique)
@@ -1340,11 +1341,10 @@ class Queue:
             ValueError: If the reservation is rejected
         """
         job.redis_server_version = self.get_redis_server_version()
-        job.origin = self.name
         if job.timeout is None:
             job.timeout = self._default_timeout
 
-        RateLimitRegistry.from_job(job).reserve_and_enqueue(job, self)
+        throttle.enqueue_job(self, job)
         return job
 
     def _enqueue_rate_limited_job(self, job: Job, pipeline: Pipeline | None = None, at_front: bool = False) -> Job:

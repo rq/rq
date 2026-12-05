@@ -416,7 +416,7 @@ class TestReadyJobRegistry(RQTestCase):
         self.assertEqual(queue.get_job_ids(), [front_job.id, sentinel.id, back_job.id])
 
     def test_enqueue_jobs_drops_stale_entries(self):
-        """Stale entries — wrong status or missing job — are removed without enqueuing."""
+        """Stale entries — wrong status, missing job or another queue's job — are removed without enqueuing."""
         queue = Queue(connection=self.connection)
 
         # Wrong status: registry says ready, but job's status was changed
@@ -430,13 +430,21 @@ class TestReadyJobRegistry(RQTestCase):
         missing_job.delete()
         self.connection.zadd(self.registry.key, {missing_job.id: current_timestamp()})
 
-        self.assertEqual(self.connection.zcard(self.registry.key), 2)
+        # Another queue's job: a reused id now belongs to a ready job of a different queue
+        other_queue = Queue('other', connection=self.connection)
+        other_queue_job = other_queue.enqueue(say_hello)
+        other_queue.remove(other_queue_job)
+        other_queue_job.set_status(JobStatus.READY_TO_ENQUEUE)
+        self.registry.add(other_queue_job)
 
-        enqueued_jobs = self.registry.enqueue_jobs([stale_status_job.id, missing_job.id])
+        self.assertEqual(self.connection.zcard(self.registry.key), 3)
+
+        enqueued_jobs = self.registry.enqueue_jobs([stale_status_job.id, missing_job.id, other_queue_job.id])
 
         self.assertEqual(enqueued_jobs, [])
         self.assertEqual(self.connection.zcard(self.registry.key), 0)
         self.assertEqual(queue.get_job_ids(), [])
+        self.assertEqual(other_queue.get_job_ids(), [])
 
     def test_enqueue_jobs_isolates_failures(self):
         """A failure on one job leaves it in the registry; other jobs still enqueue."""
