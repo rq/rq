@@ -17,9 +17,10 @@ from rq.cron import CronJob, CronScheduler, _job_data_registry
 from rq.cron_scheduler_registry import get_keys, get_registry_key
 from rq.defaults import DEFAULT_CRON_SCHEDULER_TTL
 from rq.exceptions import SchedulerNotFound
+from rq.serializers import JSONSerializer
 from rq.webhook import Webhook
 from tests import RQTestCase, system_timezone
-from tests.fixtures import div_by_zero, do_nothing, say_hello
+from tests.fixtures import CustomJob, CustomQueue, div_by_zero, do_nothing, say_hello
 
 
 class BreakLoop(Exception):
@@ -145,6 +146,41 @@ class TestCronScheduler(RQTestCase):
         # job2 should not be updated since it wasn't run
         self.assertEqual(job2.latest_enqueue_time, job_2_latest_enqueue_time)
         self.assertEqual(job2.next_enqueue_time, now + timedelta(seconds=30))
+
+    def test_enqueue_jobs_uses_serializer_job_class_and_queue_class(self):
+        """Cron jobs are enqueued with the scheduler's serializer, job class and queue class"""
+        scheduler = CronScheduler(
+            connection=self.connection, serializer=JSONSerializer, job_class=CustomJob, queue_class=CustomQueue
+        )
+        cron_job = scheduler.register(func=say_hello, queue_name=self.queue_name, args=('Cron',), interval=60)
+        scheduler.enqueue_jobs()
+
+        # The job is in the custom queue, not in a default one with the same name
+        self.assertEqual(Queue(self.queue_name, connection=self.connection).count, 0)
+        queue = CustomQueue(self.queue_name, connection=self.connection, job_class=CustomJob, serializer=JSONSerializer)
+        self.assertEqual(queue.job_ids, cron_job.get_job_ids(self.connection))
+
+        # A worker using the same serializer and job class can read it
+        job = queue.get_jobs()[0]
+        self.assertIsInstance(job, CustomJob)
+        self.assertEqual(list(job.args), ['Cron'])
+
+    def test_enqueue_jobs_keeps_queue_class_job_class(self):
+        """Without a job_class, cron jobs use the job class the queue class declares"""
+
+        class QueueWithCustomJob(CustomQueue):
+            job_class = CustomJob
+
+        scheduler = CronScheduler(connection=self.connection, queue_class=QueueWithCustomJob)
+        cron_job = scheduler.register(func=say_hello, queue_name=self.queue_name, interval=60)
+
+        job = cron_job.enqueue(
+            self.connection,
+            queue_class=scheduler.queue_class,
+            job_class=scheduler.job_class,
+            serializer=scheduler.serializer,
+        )
+        self.assertIsInstance(job, CustomJob)
 
     @patch('rq.cron.now')
     def test_calculate_sleep_interval(self, mock_now):

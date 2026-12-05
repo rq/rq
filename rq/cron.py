@@ -135,12 +135,19 @@ class CronJob:
         """Redis key of the sorted set holding IDs of jobs spawned by this cron job"""
         return get_cron_job_history_key(self.name)
 
-    def enqueue(self, connection: Redis) -> Job:
+    def enqueue(
+        self,
+        connection: Redis,
+        queue_class: type[Queue] | None = None,
+        job_class: type[Job] | None = None,
+        serializer=None,
+    ) -> Job:
         """Enqueue this job to its queue, record it in the job history and update the next run time"""
         if not self.func:
             raise ValueError('CronJob has no function to enqueue. It may have been created for monitoring purposes.')
 
-        queue = Queue(self.queue_name, connection=connection)
+        queue_class = queue_class or Queue
+        queue = queue_class(self.queue_name, connection=connection, job_class=job_class, serializer=serializer)
         # Enqueue the job and record it in one round trip
         with connection.pipeline() as pipeline:
             # Pass args and kwargs explicitly, so the function's kwargs can have the same names as job options
@@ -294,6 +301,9 @@ class CronScheduler:
         connection: Redis,
         logging_level: str | int = logging.INFO,
         name: str = '',
+        serializer=None,
+        job_class: type[Job] | None = None,
+        queue_class: type[Queue] | None = None,
     ):
         self.connection: Redis = connection
         self._cron_jobs: list[CronJob] = []
@@ -302,7 +312,10 @@ class CronScheduler:
         self.name: str = name or f'{self.hostname}:{self.pid}:{uuid.uuid4().hex[:6]}'
         self.config_file: str = ''
         self.created_at: datetime = now()
-        self.serializer = resolve_serializer()
+        self.serializer = resolve_serializer(serializer)
+        # None keeps the job class the queue class declares
+        self.job_class: type[Job] | None = job_class
+        self.queue_class: type[Queue] = queue_class if queue_class else Queue
 
         self.log: logging.Logger = logging.getLogger(__name__)
         if not self.log.hasHandlers():
@@ -376,7 +389,9 @@ class CronScheduler:
         enqueued_jobs: list[CronJob] = []
         for job in self._cron_jobs:
             if job.should_run():
-                job.enqueue(self.connection)
+                job.enqueue(
+                    self.connection, queue_class=self.queue_class, job_class=self.job_class, serializer=self.serializer
+                )
                 job.set_enqueue_time(enqueue_time)
                 enqueued_jobs.append(job)
         return enqueued_jobs
