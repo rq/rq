@@ -1,10 +1,12 @@
+import threading
+import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from redis import WatchError
 from redis.client import Pipeline
 
-from rq.exceptions import InvalidJobOperation
+from rq.exceptions import DuplicateJobError, InvalidJobOperation
 from rq.executions import Execution, ExecutionRegistry
 from rq.job import Job, JobStatus, Retry
 from rq.queue import Queue
@@ -18,9 +20,7 @@ from tests import RQTestCase
 from tests.fixtures import CustomJob, div_by_zero, returns_retry, returns_retry_with_delay, say_hello
 
 
-class TestRateLimit(RQTestCase):
-    """Test the RateLimit dataclass."""
-
+class TestRateLimit(unittest.TestCase):
     def test_init(self):
         """RateLimit can be created with valid key and concurrency."""
         rl = RateLimit(key='test', concurrency=2)
@@ -587,18 +587,6 @@ class TestRateLimitEnqueue(RQTestCase):
 
         # Only the first 2 jobs should be in the queue
         self.assertEqual(len(self.queue.job_ids), 2)
-
-    def test_throttle_rate_limit_copied_to_job(self):
-        """create_job copies the throttle config; enqueue refuses it rather than skipping reservation."""
-        rate_limit = RateLimit(key='test', max=3, duration=1)
-
-        job = self.queue.create_job(say_hello, rate_limit=rate_limit)
-        self.assertTrue(job.has_throttle_rate_limit)
-        self.assertEqual(job.rate_limit_interval_us, 333_334)
-
-        with self.assertRaises(NotImplementedError):
-            self.queue.enqueue(say_hello, rate_limit=rate_limit)
-        self.assertEqual(self.queue.job_ids, [])
 
     def test_enqueue_at_front_promotes_to_queue_front(self):
         """at_front promotes a rate-limited job to the front of its queue; the default is the back."""
@@ -1294,3 +1282,199 @@ class TestRateLimitRetry(RQTestCase):
         self.assertEqual(job1.get_status(), JobStatus.SCHEDULED)
         self.assertIn(job1.id, ScheduledJobRegistry(queue=self.queue).get_job_ids())
         self.assertIn(job2.id, registry.get_allowed_job_ids())
+
+
+class TestThrottleEnqueue(RQTestCase):
+    """Test throttle reservation through Queue.enqueue()."""
+
+    # 2^33 s in µs, the reservation script's horizon
+    HORIZON_US = 8589934592000000
+
+    def setUp(self):
+        super().setUp()
+        self.queue = Queue('default', connection=self.connection)
+        self.registry = RateLimitRegistry(key='test', connection=self.connection)
+
+    def get_tat_us(self) -> int:
+        return int(self.connection.get(self.registry.tat_key))
+
+    def get_redis_time_us(self) -> int:
+        seconds, microseconds = self.connection.time()
+        return seconds * 1_000_000 + microseconds
+
+    def get_scheduled_us(self, job: Job, queue: Queue | None = None) -> int:
+        queue = queue or self.queue
+        return round(self.connection.zscore(queue.scheduled_job_registry.key, job.id) * 1_000_000)
+
+    def test_enqueue_queues_then_schedules(self):
+        """The first job is queued now; the next is scheduled at the TAT the first one left."""
+        rate_limit = RateLimit('test', max=1, duration=60)
+
+        queued_job = self.queue.enqueue(say_hello, rate_limit=rate_limit)
+        tat_us = self.get_tat_us()
+        scheduled_job = self.queue.enqueue(say_hello, rate_limit=rate_limit)
+
+        self.assertEqual(queued_job.get_status(refresh=False), JobStatus.QUEUED)
+        self.assertEqual(queued_job.get_status(), JobStatus.QUEUED)
+        self.assertIsNotNone(queued_job.enqueued_at)
+        self.assertEqual(self.queue.job_ids, [queued_job.id])
+        self.assertIn(self.queue.key.encode(), self.connection.smembers(Queue.redis_queues_keys))
+
+        self.assertEqual(scheduled_job.get_status(refresh=False), JobStatus.SCHEDULED)
+        self.assertEqual(scheduled_job.get_status(), JobStatus.SCHEDULED)
+        self.assertIsNone(scheduled_job.enqueued_at)
+        self.assertEqual(self.get_scheduled_us(scheduled_job), tat_us)
+        self.assertEqual(self.get_tat_us(), tat_us + 60_000_000)
+
+    def test_reservations_spaced_by_interval(self):
+        """Scheduled jobs are spaced by the rounded-up interval."""
+        rate_limit = RateLimit('test', max=3, duration=1000)
+        jobs = [self.queue.enqueue(say_hello, rate_limit=rate_limit) for _ in range(4)]
+
+        scores = [self.get_scheduled_us(job) for job in jobs[1:]]
+        self.assertEqual(scores[1] - scores[0], 333_333_334)
+        self.assertEqual(scores[2] - scores[1], 333_333_334)
+
+    def test_keys_are_independent_and_shared_across_queues(self):
+        """Different keys don't delay each other; one key is shared across queues."""
+        other_queue = Queue('other', connection=self.connection)
+
+        job_a = self.queue.enqueue(say_hello, rate_limit=RateLimit('a', max=1, duration=60))
+        job_b = self.queue.enqueue(say_hello, rate_limit=RateLimit('b', max=1, duration=60))
+        self.assertEqual(self.queue.job_ids, [job_a.id, job_b.id])
+
+        rate_limit = RateLimit('test', max=1, duration=60)
+        first_job = self.queue.enqueue(say_hello, rate_limit=rate_limit)
+        second_job = other_queue.enqueue(say_hello, rate_limit=rate_limit)
+        self.assertEqual(first_job.get_status(), JobStatus.QUEUED)
+        self.assertEqual(second_job.get_status(), JobStatus.SCHEDULED)
+        self.assertEqual(other_queue.scheduled_job_registry.get_job_ids(), [second_job.id])
+
+    def test_seeded_tat(self):
+        """A future TAT is honored and a past one is ignored."""
+        rate_limit = RateLimit('test', max=1, duration=60)
+
+        seeded_tat_us = self.get_redis_time_us() + 10 * 60_000_000
+        self.connection.set(self.registry.tat_key, seeded_tat_us)
+        job = self.queue.enqueue(say_hello, rate_limit=rate_limit)
+        self.assertEqual(self.get_scheduled_us(job), seeded_tat_us)
+
+        self.connection.set(self.registry.tat_key, self.get_redis_time_us() - 1_000_000)
+        job = self.queue.enqueue(say_hello, rate_limit=rate_limit)
+        self.assertEqual(job.get_status(), JobStatus.QUEUED)
+
+    def test_tat_key_expires_at_tat(self):
+        """The TAT key expires at the stored TAT, rounded up to the millisecond."""
+        rate_limit = RateLimit('test', max=1, duration=60)
+        self.queue.enqueue(say_hello, rate_limit=rate_limit)
+        self.queue.enqueue(say_hello, rate_limit=rate_limit)
+        self.queue.enqueue(say_hello, rate_limit=rate_limit)
+
+        expires_at_ms = -(-self.get_tat_us() // 1000)
+        before_ms = self.get_redis_time_us() // 1000
+        pttl = self.connection.pttl(self.registry.tat_key)
+        after_ms = self.get_redis_time_us() // 1000
+        # PTTL is measured at some Redis time between the two readings.
+        self.assertGreaterEqual(pttl, expires_at_ms - after_ms)
+        self.assertLessEqual(pttl, expires_at_ms - before_ms)
+
+    def test_concurrent_enqueues(self):
+        """Concurrent enqueues get exactly one immediate slot and distinct slots spaced one interval apart."""
+        rate_limit = RateLimit('test', max=1, duration=60)
+        jobs: list[Job] = []
+
+        def enqueue_jobs():
+            queue = Queue('default', connection=self.connection)
+            jobs.extend(queue.enqueue(say_hello, rate_limit=rate_limit) for _ in range(25))
+
+        threads = [threading.Thread(target=enqueue_jobs) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        queued_jobs = [job for job in jobs if job.get_status(refresh=False) == JobStatus.QUEUED]
+        self.assertEqual(len(queued_jobs), 1)
+        scores = sorted(
+            self.get_scheduled_us(job) for job in jobs if job.get_status(refresh=False) == JobStatus.SCHEDULED
+        )
+        self.assertEqual(len(scores), 99)
+        self.assertEqual({later - earlier for earlier, later in zip(scores, scores[1:])}, {60_000_000})
+
+    def test_duplicate_job_id(self):
+        """A live id raises DuplicateJobError and leaves the TAT and the original job unchanged."""
+        rate_limit = RateLimit('test', max=1, duration=60)
+
+        job = self.queue.enqueue(say_hello, job_id='dup', rate_limit=rate_limit)
+        self.connection.set(self.registry.tat_key, self.HORIZON_US - 1)
+        with self.assertRaises(DuplicateJobError):
+            self.queue.enqueue(say_hello, 'other', job_id='dup', rate_limit=rate_limit)
+        self.assertEqual(self.get_tat_us(), self.HORIZON_US - 1)
+        self.assertEqual(Job.fetch('dup', connection=self.connection).args, ())
+        self.assertEqual(self.queue.job_ids, [job.id])
+
+        # A deferred job isn't overwritten by a second deferred enqueue
+        parent_job = self.queue.enqueue(say_hello)
+        self.queue.enqueue(say_hello, job_id='child', depends_on=parent_job, rate_limit=rate_limit)
+        with self.assertRaises(DuplicateJobError):
+            self.queue.enqueue(say_hello, 'other', job_id='child', depends_on=parent_job, rate_limit=rate_limit)
+        child_job = Job.fetch('child', connection=self.connection)
+        self.assertEqual(child_job.get_status(), JobStatus.DEFERRED)
+        self.assertEqual(child_job.args, ())
+
+        self.connection.delete(self.registry.tat_key)
+        job = self.queue.enqueue(say_hello, job_id='unique', unique=True, rate_limit=rate_limit)
+        self.assertEqual(job.get_status(), JobStatus.QUEUED)
+
+    def test_rejected_reservation_writes_nothing(self):
+        """A TAT past the horizon or a malformed TAT raises ValueError without saving the job."""
+        rate_limit = RateLimit('test', max=1, duration=60)
+
+        self.connection.set(self.registry.tat_key, self.HORIZON_US - 1)
+        with self.assertRaises(ValueError):
+            self.queue.enqueue(say_hello, job_id='rejected', rate_limit=rate_limit)
+        self.assertEqual(self.get_tat_us(), self.HORIZON_US - 1)
+
+        self.connection.set(self.registry.tat_key, 'invalid')
+        with self.assertRaises(ValueError):
+            self.queue.enqueue(say_hello, job_id='rejected', rate_limit=rate_limit)
+        self.assertEqual(self.connection.get(self.registry.tat_key), b'invalid')
+
+        self.assertFalse(self.connection.exists(Job.key_for('rejected')))
+        self.assertEqual(self.queue.job_ids, [])
+        self.assertEqual(self.queue.scheduled_job_registry.count, 0)
+        self.assertFalse(self.connection.exists(Queue.redis_queues_keys))
+
+    def test_unsupported_enqueue_options_raise(self):
+        """Pipelines, sync queues, enqueue_at/enqueue_in and custom key prefixes are rejected."""
+        rate_limit = RateLimit('test', max=1, duration=60)
+
+        with self.connection.pipeline() as pipeline:
+            with self.assertRaises(ValueError):
+                self.queue.enqueue(say_hello, rate_limit=rate_limit, pipeline=pipeline)
+        with self.assertRaises(ValueError):
+            Queue('default', connection=self.connection, is_async=False).enqueue(say_hello, rate_limit=rate_limit)
+        with self.assertRaises(ValueError):
+            self.queue.enqueue_at(datetime(2100, 1, 1), say_hello, rate_limit=rate_limit)
+        with self.assertRaises(ValueError):
+            self.queue.enqueue_in(timedelta(seconds=10), say_hello, rate_limit=rate_limit)
+
+        class PrefixedQueue(Queue):
+            redis_queue_namespace_prefix = 'custom:queue:'
+
+        with self.assertRaises(ValueError):
+            PrefixedQueue('default', connection=self.connection).enqueue(say_hello, rate_limit=rate_limit)
+        self.assertFalse(self.connection.exists(self.registry.tat_key))
+
+    def test_at_front_with_unfinished_parent(self):
+        """at_front survives deferral, putting the dependent at the head of the queue once promoted."""
+        parent_job = self.queue.enqueue(say_hello)
+        other_job = self.queue.enqueue(say_hello)
+        child_job = self.queue.enqueue(
+            say_hello, depends_on=parent_job, at_front=True, rate_limit=RateLimit('test', max=1, duration=60)
+        )
+
+        parent_job._status = JobStatus.FINISHED
+        parent_job.save()
+        self.queue.enqueue_dependents(parent_job)
+        self.assertEqual(self.queue.job_ids, [child_job.id, parent_job.id, other_job.id])

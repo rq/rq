@@ -28,12 +28,12 @@ if TYPE_CHECKING:
 from .callbacks import Callback, execute_failure_callback, execute_success_callback
 from .defaults import DEFAULT_RESULT_TTL, RQ_KEY_PREFIX
 from .dependency import Dependency
-from .exceptions import DequeueTimeout, NoSuchJobError
+from .exceptions import DequeueTimeout, DuplicateJobError, NoSuchJobError
 from .intermediate_queue import IntermediateQueue
 from .job import Job, JobStatus
 from .job_lifecycle import format_exc_info, record_job_failure
 from .logutils import blue, green
-from .rate_limit import RateLimit, RateLimitRegistry
+from .rate_limit import RateLimit, RateLimitMode, RateLimitRegistry, apply_reservation_result
 from .repeat import Repeat
 from .scripts import save_unique_job, schedule_unique_job
 from .serializers import Serializer, resolve_serializer
@@ -691,6 +691,13 @@ class Queue:
                     # passed in a pipeline since Queue#create_job
                     # is called from within this method.
                     pipe.watch(job.dependencies_key)
+                    if job.has_throttle_rate_limit:
+                        # Saving as deferred below would overwrite a live job; the reservation
+                        # script rejects duplicates only for jobs it saves itself.
+                        pipe.watch(job.key)
+                        if pipe.exists(job.key):
+                            pipe.reset()
+                            raise DuplicateJobError(f"Job with ID '{job.id}' already exists")
 
                     dependencies = job.fetch_dependencies(watch=True, pipeline=pipe)
 
@@ -1174,6 +1181,9 @@ class Queue:
             kwargs,
             webhooks,
         ) = Queue.parse_args(f, *args, **kwargs)
+        # A single TAT can't take an out-of-order future reservation.
+        if rate_limit and rate_limit.mode == RateLimitMode.THROTTLE:
+            raise ValueError('enqueue_at and enqueue_in are not supported with throttle rate limits')
         job = self.create_job(
             f,
             status=JobStatus.SCHEDULED,
@@ -1272,6 +1282,7 @@ class Queue:
             ValueError: If the job is rate limited and its class or this queue's class overrides
                 the default key prefix
             ValueError: If the job is rate limited and a pipeline is given
+            DuplicateJobError: If the job is throttled and its id already exists
         """
         self._check_rate_limit_namespace(job)
         if unique and not job._id:
@@ -1286,23 +1297,27 @@ class Queue:
         # job on that pipeline would overwrite the promoted status.
         if job.has_rate_limit and pipeline is not None:
             raise ValueError('rate-limited jobs cannot be enqueued with a pipeline')
-        # Raise instead of enqueueing without reservation until the throttle path exists.
-        if job.has_throttle_rate_limit:
-            raise NotImplementedError('throttle rate limits are not supported yet')
+        # Persisted with a deferred job so its later reservation pushes it to the front.
+        if at_front and job.has_throttle_rate_limit:
+            job.enqueue_at_front = True
 
         job.origin = self.name
         job = self.setup_dependencies(job, pipeline=pipeline)
-        # Add Queue key set
-        pipe = pipeline if pipeline is not None else self.connection.pipeline()
-        pipe.sadd(self.redis_queues_keys, self.key)
-        if pipeline is None:
-            pipe.execute()
+        is_deferred = job.get_status(refresh=False) == JobStatus.DEFERRED
+        # The throttle script registers the queue itself.
+        if is_deferred or not job.has_throttle_rate_limit:
+            pipe = pipeline if pipeline is not None else self.connection.pipeline()
+            pipe.sadd(self.redis_queues_keys, self.key)
+            if pipeline is None:
+                pipe.execute()
         # If we do not depend on an unfinished job, enqueue the job.
-        if job.get_status(refresh=False) != JobStatus.DEFERRED:
-            if job.has_concurrency_rate_limit:
-                return self._enqueue_rate_limited_job(job, pipeline=pipeline, at_front=at_front)
-            return self._enqueue_job(job, pipeline=pipeline, at_front=at_front, unique=unique)
-        return job
+        if is_deferred:
+            return job
+        if job.has_throttle_rate_limit:
+            return self._enqueue_throttled_job(job)
+        if job.has_concurrency_rate_limit:
+            return self._enqueue_rate_limited_job(job, pipeline=pipeline, at_front=at_front)
+        return self._enqueue_job(job, pipeline=pipeline, at_front=at_front, unique=unique)
 
     def _check_rate_limit_namespace(self, job: Job) -> None:
         """Rejects a rate-limited job whose class or this queue's class overrides the default
@@ -1312,6 +1327,27 @@ class Queue:
             or self.redis_queue_namespace_prefix != Queue.redis_queue_namespace_prefix
         ):
             raise ValueError('rate_limit is not supported with custom job or queue key prefixes')
+
+    def _enqueue_throttled_job(self, job: Job) -> Job:
+        """Reserve the job's eligibility time and save it in one script: queued if eligible now,
+        otherwise scheduled in this queue's `ScheduledJobRegistry` for the scheduler to promote.
+
+        Unlike `_prepare_for_queue()`, this sets status and `enqueued_at` only after the script
+        succeeds, so a rejected or scheduled job never looks queued.
+
+        Raises:
+            DuplicateJobError: If the job's id already exists
+            ValueError: If the reservation is rejected
+        """
+        job.redis_server_version = self.get_redis_server_version()
+        job.origin = self.name
+        if job.timeout is None:
+            job.timeout = self._default_timeout
+
+        enqueued_at = now()
+        result = RateLimitRegistry.from_job(job).reserve_and_enqueue(job, self, enqueued_at)
+        apply_reservation_result(job, result, enqueued_at)
+        return job
 
     def _enqueue_rate_limited_job(self, job: Job, pipeline: Pipeline | None = None, at_front: bool = False) -> Job:
         """Enqueue a job through the rate limit registry.

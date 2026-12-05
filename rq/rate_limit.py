@@ -3,13 +3,19 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from enum import IntEnum
 from functools import cached_property
+from typing import TYPE_CHECKING
 
 from redis import Redis
 from redis.client import Pipeline
 
 from .defaults import RQ_KEY_PREFIX
+from .exceptions import DuplicateJobError
 from .job import Job, JobStatus
+from .scripts import _build_hset_args
 from .utils import as_text, current_timestamp, now, utcformat
+
+if TYPE_CHECKING:
+    from .queue import Queue
 
 
 class RateLimitMode(IntEnum):
@@ -155,13 +161,113 @@ return 0
 """
 
 
+class ReservationResult(IntEnum):
+    """Return codes of the throttle reservation scripts. Rejections write nothing."""
+
+    QUEUED = 0
+    SCHEDULED = 1
+    DUPLICATE = -1
+    HORIZON_EXCEEDED = -2
+    INVALID_TAT = -3
+
+
+# Lua: reserve the job's eligibility time (GCRA with zero tolerance): the later of Redis TIME
+# and the stored TAT (theoretical arrival time). Checks only; the caller's tail does the writes,
+# in the order place_job, job hash, mark_job, commit_tat, so a failed placement leaves nothing.
+# KEYS: tat_key, queue_key, scheduled_key, job_key, dependents_key, dependencies_key
+# ARGV: interval_us, job_id, at_front ('1' or '0'), enqueued_at, ttl (-1 for none)
+THROTTLE_RESERVE_SCRIPT = """
+local interval_us = tonumber(ARGV[1])
+local time = redis.call('TIME')
+local now_us = tonumber(time[1]) * 1000000 + tonumber(time[2])
+local eligible_at_us = now_us
+local stored_tat = redis.call('GET', KEYS[1])
+if stored_tat then
+    local tat_us = tonumber(stored_tat)
+    -- Refuse rather than reset, which would over-admit.
+    if not tat_us then return -3 end
+    if tat_us > now_us then eligible_at_us = tat_us end
+end
+local new_tat_us = eligible_at_us + interval_us
+-- 2^33 s in µs (~year 2242): keeps the integer TAT and the float-seconds score µs-exact
+if new_tat_us >= 8589934592000000 then return -2 end
+local is_queued = eligible_at_us == now_us
+
+local function place_job()
+    if is_queued then
+        if ARGV[3] == '1' then
+            redis.call('LPUSH', KEYS[2], ARGV[2])
+        else
+            redis.call('RPUSH', KEYS[2], ARGV[2])
+        end
+    else
+        redis.call('ZADD', KEYS[3], eligible_at_us / 1000000, ARGV[2])
+    end
+end
+
+local function mark_job()
+    if is_queued then
+        redis.call('HSET', KEYS[4], 'status', 'queued', 'enqueued_at', ARGV[4])
+    else
+        redis.call('HSET', KEYS[4], 'status', 'scheduled')
+    end
+    local ttl = tonumber(ARGV[5])
+    if ttl > 0 then
+        for i = 4, 6 do redis.call('EXPIRE', KEYS[i], ttl) end
+    end
+end
+
+-- string.format keeps the TAT an integer string; tostring would use %.14g.
+local function commit_tat()
+    redis.call('SET', KEYS[1], string.format('%d', new_tat_us))
+    redis.call('PEXPIREAT', KEYS[1], math.ceil(new_tat_us / 1000))
+end
+"""
+
+# Lua: save a new throttled job, then queue or schedule it per its reservation.
+# KEYS: as THROTTLE_RESERVE_SCRIPT, plus queues_key (rq:queues)
+# ARGV: as THROTTLE_RESERVE_SCRIPT, then the job hash's field/value pairs
+RESERVE_AND_ENQUEUE_SCRIPT = (
+    """
+-- A live id always raises DuplicateJobError, even when the reservation would fail.
+if redis.call('EXISTS', KEYS[4]) == 1 then return -1 end
+"""
+    + THROTTLE_RESERVE_SCRIPT
+    + """
+place_job()
+redis.call('HSET', KEYS[4], unpack(ARGV, 6))
+mark_job()
+redis.call('SADD', KEYS[7], KEYS[2])
+commit_tat()
+if is_queued then return 0 end
+return 1
+"""
+)
+
+
+def apply_reservation_result(job: Job, result: ReservationResult, enqueued_at: datetime) -> None:
+    """Raise for a rejected reservation, or update the job's in-memory status to match Redis."""
+    if result == ReservationResult.DUPLICATE:
+        raise DuplicateJobError(f"Job with ID '{job.id}' already exists")
+    if result == ReservationResult.HORIZON_EXCEEDED:
+        raise ValueError(f'Throttle {job.rate_limit_key!r} is reserved too far ahead to schedule job {job.id}')
+    if result == ReservationResult.INVALID_TAT:
+        raise ValueError(f'Throttle {job.rate_limit_key!r} has a malformed TAT in Redis')
+    if result == ReservationResult.QUEUED:
+        job._status = JobStatus.QUEUED
+        job.enqueued_at = enqueued_at
+    else:
+        job._status = JobStatus.SCHEDULED
+
+
 class RateLimitRegistry:
-    """Manages the allowed and rate_limited sorted sets for a rate limit key.
+    """Manages the Redis keys for a rate limit key.
 
     Each rate limit key has:
     - rq:rl:{key} — a hash storing config (e.g., concurrency)
     - rq:rl:{key}:allowed — sorted set of job IDs the limiter has let through
     - rq:rl:{key}:rate_limited — sorted set of job IDs the limiter is holding back
+    - rq:rl-tat:{key} — the throttle's TAT in integer microseconds, expiring at the TAT
     """
 
     rl_keys_key = RQ_KEY_PREFIX + ':rl-keys'
@@ -173,6 +279,7 @@ class RateLimitRegistry:
         self._release_script = connection.register_script(RELEASE_AND_ENQUEUE_SCRIPT)
         self._release_stale_script = connection.register_script(RELEASE_STALE_AND_ENQUEUE_SCRIPT)
         self._cleanup_script = connection.register_script(CLEANUP_REGISTRY_SCRIPT)
+        self._reserve_and_enqueue_script = connection.register_script(RESERVE_AND_ENQUEUE_SCRIPT)
 
     def register(self, concurrency: int, pipeline: Pipeline) -> None:
         """Register this rate limit key and persist its config."""
@@ -208,6 +315,40 @@ class RateLimitRegistry:
     @property
     def rate_limited_key(self) -> str:
         return f'{RQ_KEY_PREFIX}:rl:{self.key}:rate_limited'
+
+    @property
+    def tat_key(self) -> str:
+        return f'{RQ_KEY_PREFIX}:rl-tat:{self.key}'
+
+    def reserve_and_enqueue(self, job: Job, queue: Queue, enqueued_at: datetime) -> ReservationResult:
+        """Reserve the job's eligibility time and save it, queued if eligible now or scheduled
+        in `queue`'s `ScheduledJobRegistry` otherwise, in one script.
+
+        Raises:
+            ValueError: If the script returns an unknown code
+        """
+        assert job.rate_limit_interval_us
+        ttl = job.ttl if job.ttl is not None else -1
+        result = self._reserve_and_enqueue_script(
+            keys=[
+                self.tat_key,
+                queue.key,
+                queue.scheduled_job_registry.key,
+                job.key,
+                job.dependents_key,
+                job.dependencies_key,
+                queue.redis_queues_keys,
+            ],
+            args=[
+                job.rate_limit_interval_us,
+                job.id,
+                '1' if job.should_enqueue_at_front() else '0',
+                utcformat(enqueued_at),
+                ttl,
+                *_build_hset_args(job),
+            ],
+        )
+        return ReservationResult(result)
 
     def get_allowed_job_ids(self) -> list[str]:
         """Returns job IDs in the allowed set, ordered by timestamp."""
