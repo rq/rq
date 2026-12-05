@@ -17,6 +17,7 @@ from rq.registry import (
     FailedJobRegistry,
     FinishedJobRegistry,
     ReadyJobRegistry,
+    ScheduledJobRegistry,
     StartedJobRegistry,
     clean_registries,
 )
@@ -1022,6 +1023,49 @@ class TestStartedJobRegistry(RQTestCase):
         self.assertNotIn(job.id, self.queue.get_job_ids())
         self.assertNotIn(job.id, FailedJobRegistry(connection=self.connection))
         self.assertIn((job.id, execution_b.id), self.registry.get_job_and_execution_ids())
+
+    def test_a_job_reclaimed_during_the_failure_write_is_not_failed_or_retried(self):
+        """Cleanup reclaims the job and worker B starts it after A's ownership check passes."""
+        self.queue.enqueue(say_hello, retry=Retry(max=2))
+        worker_a = SimpleWorker([self.queue], connection=self.connection)
+        job, execution_a = self._start(worker_a)
+        check = SimpleWorker._execution_was_reclaimed
+        taken = []
+
+        def reclaim_after_check(*args):
+            reclaimed = check(*args)
+            if not taken:
+                taken.append(self._reclaim(job, execution_a))
+            return reclaimed
+
+        with mock.patch.object(SimpleWorker, '_execution_was_reclaimed', side_effect=reclaim_after_check):
+            worker_a.handle_job_failure(job, self.queue, started_job_registry=self.registry, execution=execution_a)
+
+        _job_b, execution_b = taken[0]
+        reloaded = Job.fetch(job.id, connection=self.connection)
+        self.assertEqual(reloaded.get_status(), JobStatus.STARTED)
+        # Cleanup used one retry to hand the job on. A must not use another.
+        self.assertEqual(reloaded.retries_left, 1)
+        self.assertNotIn(job.id, self.queue.get_job_ids())
+        self.assertNotIn(job.id, FailedJobRegistry(connection=self.connection))
+        self.assertIn((job.id, execution_b.id), self.registry.get_job_and_execution_ids())
+
+    def test_a_failure_scheduled_for_retry_commits_in_one_transaction(self):
+        """Scheduling a retry writes the job's status through the watched transaction, not around it."""
+        self.queue.enqueue(say_hello, retry=Retry(max=1, interval=60))
+        worker = SimpleWorker([self.queue], connection=self.connection)
+        job, execution = self._start(worker)
+
+        with mock.patch.object(
+            SimpleWorker, '_execution_was_reclaimed', wraps=SimpleWorker._execution_was_reclaimed
+        ) as check:
+            worker.handle_job_failure(job, self.queue, started_job_registry=self.registry, execution=execution)
+
+        self.assertEqual(check.call_count, 1)
+        reloaded = Job.fetch(job.id, connection=self.connection)
+        self.assertEqual(reloaded.get_status(), JobStatus.SCHEDULED)
+        self.assertEqual(reloaded.retries_left, 0)
+        self.assertIn(job.id, ScheduledJobRegistry(queue=self.queue))
 
     def test_a_canceled_running_job_still_records_its_result(self):
         """cancel() also removes the execution from the registry, but doesn't hand the job on."""

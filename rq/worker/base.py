@@ -743,68 +743,81 @@ class BaseWorker:
         its dependents. Frees its rate limit slot unless the job was requeued.
         """
         self.log.debug('Worker %s: handling failed execution of job %s', self.name, job.id)
-        if execution is not None:
-            registry = started_job_registry if started_job_registry is not None else job.started_job_registry
-            if self._execution_was_reclaimed(self.connection, registry, job, execution):
-                # Failing or retrying the job now would overlap whoever runs it next.
-                self._discard_reclaimed_execution(job, execution)
-                return
+        if started_job_registry is None:
+            started_job_registry = StartedJobRegistry(
+                job.origin, self.connection, job_class=self.job_class, serializer=self.serializer
+            )
+        # A job stopped on request is marked STOPPED rather than FAILED and is never retried.
+        job_is_stopped = self._stopped_job_id == job.id
+        retry = job.should_retry and not job_is_stopped
+        if job_is_stopped:
+            self._stopped_job_id = None
+        retries_left = job.retries_left
+
         with self.connection.pipeline() as pipeline:
-            if started_job_registry is None:
-                started_job_registry = StartedJobRegistry(
-                    job.origin, self.connection, job_class=self.job_class, serializer=self.serializer
-                )
+            while True:
+                try:
+                    if execution is not None:
+                        # Watching the job key makes the ownership check and the writes below one
+                        # transaction: if cleanup reclaims the job and another worker restarts it in
+                        # between, execute() raises WatchError and the check runs again.
+                        pipeline.watch(job.key)
+                        if self._execution_was_reclaimed(pipeline, started_job_registry, job, execution):
+                            # Failing or retrying the job now would overlap whoever runs it next.
+                            pipeline.reset()
+                            self._discard_reclaimed_execution(job, execution)
+                            return
+                        pipeline.multi()
 
-            # A job stopped on request is marked STOPPED rather than FAILED and is never retried.
-            job_is_stopped = self._stopped_job_id == job.id
-            retry = job.should_retry and not job_is_stopped
+                    if job_is_stopped:
+                        job.set_status(JobStatus.STOPPED, pipeline=pipeline)
+                    elif not retry:
+                        # A retried job gets its status from job.retry() below.
+                        job.set_status(JobStatus.FAILED, pipeline=pipeline)
 
-            if job_is_stopped:
-                job.set_status(JobStatus.STOPPED, pipeline=pipeline)
-                self._stopped_job_id = None
-            else:
-                # A retried job gets its status from job.retry() below.
-                if not retry:
-                    job.set_status(JobStatus.FAILED, pipeline=pipeline)
+                    execution_id = execution.id if execution else None
+                    execution_started_at = execution.created_at if execution else None
+                    execution_ended_at = job.ended_at
 
-            execution_id = execution.id if execution else None
-            execution_started_at = execution.created_at if execution else None
-            execution_ended_at = job.ended_at
+                    self.cleanup_execution(job, pipeline=pipeline, execution=execution)
 
-            self.cleanup_execution(job, pipeline=pipeline, execution=execution)
+                    if not self.disable_default_exception_handler and not retry:
+                        job._handle_failure(
+                            exc_string,
+                            pipeline=pipeline,
+                            worker_name=self.name,
+                            execution_id=execution_id,
+                            execution_started_at=execution_started_at,
+                            execution_ended_at=execution_ended_at,
+                        )
 
-            if not self.disable_default_exception_handler and not retry:
-                job._handle_failure(
-                    exc_string,
-                    pipeline=pipeline,
-                    worker_name=self.name,
-                    execution_id=execution_id,
-                    execution_started_at=execution_started_at,
-                    execution_ended_at=execution_ended_at,
-                )
+                    self.increment_failed_job_count(pipeline)
+                    if job.started_at and job.ended_at:
+                        self.increment_total_working_time(job.ended_at - job.started_at, pipeline)
 
-            self.increment_failed_job_count(pipeline)
-            if job.started_at and job.ended_at:
-                self.increment_total_working_time(job.ended_at - job.started_at, pipeline)
+                    if retry:
+                        job.retry(queue, pipeline)
 
-            if retry:
-                job.retry(queue, pipeline)
-                should_enqueue_dependents = False
-            else:
-                should_enqueue_dependents = True
+                    try:
+                        pipeline.execute()
+                    except redis.exceptions.WatchError:
+                        raise
+                    except Exception:
+                        # Log instead of raising; the failure may not be persisted, so skip follow-up actions.
+                        self.log.exception('Worker %s: failed to persist failure of job %s', self.name, job.id)
+                        return
+                    break
+                except redis.exceptions.WatchError:
+                    # job.retry() decremented retries_left for the aborted attempt.
+                    job.retries_left = retries_left
+                    continue
 
-            try:
-                pipeline.execute()
-            except Exception:
-                # Log instead of raising; the failure may not be persisted, so skip follow-up actions.
-                self.log.exception('Worker %s: failed to persist failure of job %s', self.name, job.id)
-            else:
-                # Send webhooks once the failure is persisted. send_webhooks never raises.
-                if not retry and not job_is_stopped:
-                    job.send_webhooks(JobStatus.FAILED, exc_string=exc_string)
-                if should_enqueue_dependents:
-                    self._enqueue_dependents_safely(queue, job)
-                self._release_slot_safely(job)
+        # Send webhooks once the failure is persisted. send_webhooks never raises.
+        if not retry and not job_is_stopped:
+            job.send_webhooks(JobStatus.FAILED, exc_string=exc_string)
+        if not retry:
+            self._enqueue_dependents_safely(queue, job)
+        self._release_slot_safely(job)
 
     def _enqueue_dependents_safely(self, queue: Queue, job: Job) -> None:
         """Enqueue dependents after the failure commits, logging errors so slot release still runs."""
