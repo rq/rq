@@ -1666,7 +1666,7 @@ class BaseWorker:
             bool: True after finished.
         """
         try:
-            remove_from_intermediate_queue = len(self.queues) == 1
+            remove_from_intermediate_queue = len(self.queues) == 1 or job._claimed_in_intermediate_queue
             self.prepare_job_execution(job, remove_from_intermediate_queue)
 
             job.started_at = now()
