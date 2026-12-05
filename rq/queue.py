@@ -33,7 +33,7 @@ from .intermediate_queue import IntermediateQueue
 from .job import Job, JobStatus
 from .job_lifecycle import format_exc_info, record_job_failure
 from .logutils import blue, green
-from .rate_limit import RateLimit, RateLimitMode, RateLimitRegistry, apply_reservation_result
+from .rate_limit import RateLimit, RateLimitMode, RateLimitRegistry
 from .repeat import Repeat
 from .scripts import save_unique_job, schedule_unique_job
 from .serializers import Serializer, resolve_serializer
@@ -662,7 +662,7 @@ class Queue:
         if rate_limit:
             job.rate_limit_key = rate_limit.key
             job.rate_limit_concurrency = rate_limit.concurrency
-            job.rate_limit_interval_us = rate_limit.interval_us
+            job.rate_limit_interval_ms = rate_limit.interval_ms
 
         return job
 
@@ -1344,9 +1344,7 @@ class Queue:
         if job.timeout is None:
             job.timeout = self._default_timeout
 
-        enqueued_at = now()
-        result = RateLimitRegistry.from_job(job).reserve_and_enqueue(job, self, enqueued_at)
-        apply_reservation_result(job, result, enqueued_at)
+        RateLimitRegistry.from_job(job).reserve_and_enqueue(job, self)
         return job
 
     def _enqueue_rate_limited_job(self, job: Job, pipeline: Pipeline | None = None, at_front: bool = False) -> Job:

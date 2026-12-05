@@ -242,7 +242,7 @@ class Job:
 
         self.rate_limit_key: str | None = None
         self.rate_limit_concurrency: int | None = None
-        self.rate_limit_interval_us: int | None = None
+        self.rate_limit_interval_ms: int | None = None
 
         self._cached_result: Result | None = None
         self.log = logger
@@ -598,7 +598,7 @@ class Job:
 
     @property
     def has_throttle_rate_limit(self) -> bool:
-        return bool(self.rate_limit_key and self.rate_limit_interval_us)
+        return bool(self.rate_limit_key and self.rate_limit_interval_ms)
 
     @property
     def has_rate_limit(self) -> bool:
@@ -1075,7 +1075,7 @@ class Job:
 
         self.rate_limit_key = as_text(obj['rate_limit_key']) if obj.get('rate_limit_key') else None
         self.rate_limit_concurrency = int(obj['rate_limit_concurrency']) if obj.get('rate_limit_concurrency') else None
-        self.rate_limit_interval_us = int(obj['rate_limit_interval_us']) if obj.get('rate_limit_interval_us') else None
+        self.rate_limit_interval_ms = int(obj['rate_limit_interval_ms']) if obj.get('rate_limit_interval_ms') else None
 
         raw_exc_info = obj.get('exc_info')
         if raw_exc_info:
@@ -1148,8 +1148,8 @@ class Job:
             obj['rate_limit_key'] = self.rate_limit_key
         if self.rate_limit_concurrency:
             obj['rate_limit_concurrency'] = self.rate_limit_concurrency
-        if self.rate_limit_interval_us:
-            obj['rate_limit_interval_us'] = self.rate_limit_interval_us
+        if self.rate_limit_interval_ms:
+            obj['rate_limit_interval_ms'] = self.rate_limit_interval_ms
 
         if self._result is not None and include_result:
             try:

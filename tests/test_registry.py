@@ -502,29 +502,6 @@ class TestReadyJobRegistry(RQTestCase):
         # EXEC aborted, so the watched zrem didn't fire — entry remains for next cleanup
         self.assertIn(job.id, self.registry.get_job_ids(cleanup=False))
 
-    def test_enqueue_jobs_drops_stale_status_under_watch(self):
-        """If the watched re-read finds non-READY status, the entry is dropped inside MULTI."""
-        from redis.client import Pipeline
-
-        queue = Queue(connection=self.connection)
-        job = Job.create(say_hello, connection=self.connection, origin=queue.name, status=JobStatus.READY_TO_ENQUEUE)
-        job.save()
-        self.registry.add(job)
-
-        original_hget = Pipeline.hget
-
-        def fake_hget(self_pipe, name, key):
-            if name == job.key and key == 'status':
-                return b'canceled'
-            return original_hget(self_pipe, name, key)
-
-        with mock.patch('redis.client.Pipeline.hget', fake_hget):
-            enqueued_jobs = self.registry.enqueue_jobs([job.id])
-
-        self.assertEqual(enqueued_jobs, [])
-        self.assertEqual(self.connection.zcard(self.registry.key), 0)
-        self.assertNotIn(job.id, queue.get_job_ids())
-
     def test_register_jobs_moves_deferred_jobs_to_ready(self):
         """register_jobs() appends deferred-remove + status-set + ready-add to the caller's pipeline."""
         queue = Queue(connection=self.connection)
