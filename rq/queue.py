@@ -43,18 +43,6 @@ from .webhook import Webhook
 
 logger = logging.getLogger('rq.queue')
 
-_PUSH_JOB_IF_MISSING_SCRIPT = """
-local job_ids = redis.call('LRANGE', KEYS[1], 0, -1)
-for _, queued_job_id in ipairs(job_ids) do
-    if queued_job_id == ARGV[1] then
-        return 0
-    end
-end
-
-redis.call('LPUSH', KEYS[1], ARGV[1])
-return 1
-"""
-
 
 class EnqueueData(
     namedtuple(
@@ -1829,12 +1817,6 @@ class Queue:
             return job_fetch_result
 
     @classmethod
-    def _push_job_id_if_missing(cls, connection: Redis, queue_key: str, job_id: str) -> bool:
-        """Push a popped job ID back to the front of its ready queue if not already queued."""
-        script = connection.register_script(_PUSH_JOB_IF_MISSING_SCRIPT)
-        return bool(script(keys=[queue_key], args=[job_id]))
-
-    @classmethod
     def _fetch_dequeued_job(
         cls,
         connection: Redis,
@@ -1848,7 +1830,7 @@ class Queue:
         """Post-pop processing shared by `dequeue_any` and the async worker:
         rebuild the Queue from its key and fetch the Job. Returns None when the
         job hash no longer exists (caller should dequeue again); attaches
-        job_id/queue metadata to other fetch errors.
+        job_id/queue metadata to unsupported compression errors.
         """
         job_cls: type[Job] = backend_class(cls, 'job_class', override=job_class)
         queue = cls.from_queue_key(
@@ -1863,17 +1845,15 @@ class Queue:
         except NoSuchJobError:
             # Silently pass on jobs that don't exist (anymore)
             return None
-        except Exception as e:
-            if isinstance(e, UnsupportedCompressionError):
-                if from_intermediate_queue:
-                    queue.intermediate_queue._restore_to_queue(job_id)
-                else:
-                    cls._push_job_id_if_missing(connection, queue_key, job_id)
-            # Attach queue information on the exception for improved error
-            # reporting
+        except UnsupportedCompressionError as e:
+            if from_intermediate_queue:
+                queue.intermediate_queue._restore_to_queue(job_id)
+            else:
+                queue.push_job_id(job_id, at_front=True)
+            # Attach queue information on the exception for improved error reporting.
             e.job_id = job_id  # type: ignore[attr-defined]
             e.queue = queue  # type: ignore[attr-defined]
-            raise e
+            raise
         return job, queue
 
     # Total ordering definition (the rest of the required Python methods are

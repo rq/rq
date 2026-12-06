@@ -426,6 +426,7 @@ class TestWorker(RQTestCase):
 
         queue = Queue('zstd-single-queue', connection=self.connection, use_zstd=True)
         zstd_job = queue.enqueue(say_hello, 'Zstandard job')
+        payload = self.connection.hget(zstd_job.key, 'data')
 
         incompatible_worker = Worker([queue], connection=self.connection)
         with mock.patch('rq.job.zstd', None):
@@ -433,6 +434,7 @@ class TestWorker(RQTestCase):
 
         self.assertEqual(queue.get_job_ids(), [zstd_job.id])
         self.assertEqual(queue.intermediate_queue.get_job_ids(), [])
+        self.assertEqual(self.connection.hget(zstd_job.key, 'data'), payload)
         self.assertEqual(zstd_job.get_status(refresh=True), JobStatus.QUEUED)
 
         compatible_worker = Worker([queue], connection=self.connection)
@@ -440,15 +442,34 @@ class TestWorker(RQTestCase):
         self.assertEqual(queue.get_job_ids(), [])
         self.assertEqual(zstd_job.get_status(refresh=True), JobStatus.FINISHED)
 
-    def test_worker_preserves_unreadable_zstd_job_across_dequeue_paths(self):
-        """LPOP and LMOVE preserve unreadable Zstd jobs without touching unrelated intermediate entries."""
+    def test_lpop_zstd_recovery_restores_one_occurrence_when_id_is_already_ready(self):
+        queue = Queue('zstd-lpop-duplicate', connection=self.connection)
+        other_queue = Queue('zstd-lpop-other', connection=self.connection)
+        job = queue.enqueue(say_hello)
+        payload = ZSTD_MAGIC + b'unsupported payload'
+        self.connection.hset(job.key, 'data', payload)
+        queue.push_job_id(job.id)
+
+        with mock.patch('rq.job.zstd', None):
+            with self.assertRaises(UnsupportedCompressionError) as raised:
+                Queue.dequeue_any([queue, other_queue], timeout=None, connection=self.connection)
+
+        self.assertEqual(raised.exception.job_id, job.id)
+        self.assertEqual(queue.get_job_ids(), [job.id, job.id])
+        self.assertEqual(queue.intermediate_queue.get_job_ids(), [])
+        self.assertEqual(self.connection.hget(job.key, 'data'), payload)
+
+    def test_multi_queue_lpop_recovery_preserves_intermediate_queue_entries(self):
+        """LPOP recovery restores its job without changing intermediate entries."""
         queue = Queue('zstd-worker-unsupported', connection=self.connection)
         other_queue = Queue('zstd-worker-other', connection=self.connection)
         job = queue.enqueue(say_hello)
+        intermediate_job = queue.enqueue(say_hello)
+        queue.remove(intermediate_job)
         unsupported_data = ZSTD_MAGIC + b'payload'
         self.connection.hset(job.key, 'data', unsupported_data)
-        # Ensure LPOP recovery never touches intermediate_queue entries owned elsewhere.
         self.connection.rpush(queue.intermediate_queue_key, job.id)
+        self.connection.rpush(queue.intermediate_queue_key, intermediate_job.id)
 
         worker = Worker([queue, other_queue], connection=self.connection)
         with mock.patch('rq.job.zstd', None):
@@ -456,10 +477,16 @@ class TestWorker(RQTestCase):
                 worker.dequeue_job_and_maintain_ttl(10)
 
         self.assertEqual(queue.get_job_ids(), [job.id])
-        self.assertEqual(queue.intermediate_queue.get_job_ids(), [job.id])
+        self.assertEqual(queue.intermediate_queue.get_job_ids(), [job.id, intermediate_job.id])
 
-        # Clear the synthetic intermediate entry, then let single-queue work() consume the preserved ID.
-        self.connection.delete(queue.intermediate_queue_key)
+    @min_redis_version((6, 2, 0))
+    def test_single_queue_lmove_recovery_restores_unreadable_job(self):
+        """LMOVE recovery restores the job and keeps its compressed payload intact."""
+        queue = Queue('zstd-single-unsupported', connection=self.connection)
+        job = queue.enqueue(say_hello)
+        unsupported_data = ZSTD_MAGIC + b'payload'
+        self.connection.hset(job.key, 'data', unsupported_data)
+
         with mock.patch('rq.job.zstd', None):
             self.assertFalse(Worker([queue], connection=self.connection).work(burst=True))
 

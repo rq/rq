@@ -1,9 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from threading import Barrier
+from threading import Barrier, Event, Lock
 from unittest.mock import Mock, patch
 
 import pytest
+from redis.client import Pipeline
 
 from rq import Queue, Worker
 from rq.intermediate_queue import IntermediateQueue
@@ -287,19 +288,94 @@ class TestIntermediateQueue(RQTestCase):
         self.assertEqual(self.intermediate_queue.get_job_ids(), [job.id])
         self.assertEqual(self.queue.get_job_ids(), [])
 
+    def test_restore_to_queue_preserves_job_and_payload(self):
+        job = self.queue.enqueue(say_hello)
+        payload = self.connection.hget(job.key, 'data')
+        self.connection.lmove(self.queue.key, self.intermediate_queue.key)
+
+        self.assertTrue(self.intermediate_queue._restore_to_queue(job.id))
+
+        self.assertEqual(self.queue.get_job_ids(), [job.id])
+        self.assertEqual(self.intermediate_queue.get_job_ids(), [])
+        self.assertEqual(self.connection.hget(job.key, 'data'), payload)
+
     def test_concurrent_restore_to_queue_is_atomic_and_idempotent(self):
         """Concurrent restoration of an intermediate entry adds only one ready-queue entry."""
         job = self.queue.enqueue(say_hello)
         self.connection.lmove(self.queue.key, self.intermediate_queue.key)
         barrier = Barrier(2)
+        lock = Lock()
+        execute_count = 0
+        original_execute = Pipeline.execute
+
+        def synchronize_transactions(pipeline, *args, **kwargs):
+            nonlocal execute_count
+            with lock:
+                execute_count += 1
+                should_synchronize = execute_count <= 2
+            if should_synchronize:
+                barrier.wait(timeout=10)
+            return original_execute(pipeline, *args, **kwargs)
 
         def restore_job():
-            barrier.wait()
             return self.intermediate_queue._restore_to_queue(job.id)
 
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            results = [future.result() for future in [executor.submit(restore_job) for _ in range(2)]]
+        with patch.object(Pipeline, 'execute', synchronize_transactions):
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(restore_job) for _ in range(2)]
+                results = [future.result(timeout=10) for future in futures]
 
         self.assertEqual(sorted(results), [False, True])
         self.assertEqual(self.queue.get_job_ids(), [job.id])
         self.assertEqual(self.intermediate_queue.get_job_ids(), [])
+
+    def test_restore_to_queue_moves_identical_intermediate_occurrences_independently(self):
+        job = self.queue.enqueue(say_hello)
+        self.connection.lmove(self.queue.key, self.intermediate_queue.key)
+        self.queue.push_job_id(job.id)
+        self.connection.lmove(self.queue.key, self.intermediate_queue.key)
+
+        self.assertEqual(self.intermediate_queue.get_job_ids(), [job.id, job.id])
+        self.assertTrue(self.intermediate_queue._restore_to_queue(job.id))
+        self.assertTrue(self.intermediate_queue._restore_to_queue(job.id))
+
+        self.assertEqual(self.queue.get_job_ids(), [job.id, job.id])
+        self.assertEqual(self.intermediate_queue.get_job_ids(), [])
+
+    def test_restore_to_queue_does_not_dedupe_against_ready_queue(self):
+        job = self.queue.enqueue(say_hello)
+        self.connection.lmove(self.queue.key, self.intermediate_queue.key)
+        self.queue.push_job_id(job.id)
+
+        self.assertTrue(self.intermediate_queue._restore_to_queue(job.id))
+
+        self.assertEqual(self.queue.get_job_ids(), [job.id, job.id])
+        self.assertEqual(self.intermediate_queue.get_job_ids(), [])
+
+    def test_restore_racing_with_execution_registration_does_not_requeue_job(self):
+        job = self.queue.enqueue(say_hello)
+        self.connection.lmove(self.queue.key, self.intermediate_queue.key)
+        worker = Worker([self.queue], connection=self.connection)
+        transaction_ready = Event()
+        continue_transaction = Event()
+        original_execute = Pipeline.execute
+
+        def pause_recovery_transaction(pipeline, *args, **kwargs):
+            if pipeline.explicit_transaction and not transaction_ready.is_set():
+                transaction_ready.set()
+                if not continue_transaction.wait(timeout=10):
+                    raise TimeoutError('Timed out waiting to register the execution')
+            return original_execute(pipeline, *args, **kwargs)
+
+        with patch.object(Pipeline, 'execute', pause_recovery_transaction):
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(self.intermediate_queue._restore_to_queue, job.id)
+                try:
+                    self.assertTrue(transaction_ready.wait(timeout=10))
+                    worker.prepare_execution(job)
+                finally:
+                    continue_transaction.set()
+                self.assertFalse(future.result(timeout=10))
+
+        self.assertEqual(self.queue.get_job_ids(), [])
+        self.assertEqual(self.intermediate_queue.get_job_ids(), [job.id])
