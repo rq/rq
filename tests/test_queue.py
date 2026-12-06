@@ -204,6 +204,12 @@ class TestQueue(RQTestCase):
         self.assertEqual(q.count, 2)
         self.assertEqual(len(q), 2)
 
+    def test_compact_empty_queue(self):
+        """Queue.compact() does nothing on an empty queue."""
+        q = Queue(connection=self.connection)
+        q.compact()
+        self.assertEqual(q.count, 0)
+
     def test_enqueue(self):
         """Enqueueing job onto queues."""
         q = Queue(connection=self.connection)
