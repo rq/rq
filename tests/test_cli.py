@@ -6,6 +6,7 @@ from time import sleep
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+import click
 import pytest
 from click.testing import CliRunner
 from redis import Redis
@@ -131,8 +132,24 @@ class TestRQCli(CLITestCase):
         cli_config = CliConfig(death_penalty_class='rq.job.Job')
         self.assertEqual(Job, cli_config.death_penalty_class)
 
-        with self.assertRaises(ValueError):
+        with self.assertRaises(click.BadParameter):
             CliConfig(death_penalty_class='rq.abcd')
+
+    def test_invalid_class_arguments(self):
+        """Invalid --*-class values are reported as click parameter errors"""
+        runner = CliRunner()
+        cases = [
+            ('--worker-class', 'rq.worker.NonExistantWorker'),
+            ('--job-class', 'rq.job.NonExistantJob'),
+            ('--queue-class', 'rq.queue.NonExistantQueue'),
+            ('--queue-class', 'rq.utils.get_version'),
+            ('--connection-class', 'redis.NonExistantConnection'),
+        ]
+        for option, value in cases:
+            with self.subTest(option=option, value=value):
+                result = runner.invoke(main, ['info', option, value])
+                self.assertEqual(result.exit_code, 2)
+                self.assertIn(f'Invalid value for {option}', result.output)
 
     def test_empty_nothing(self):
         """rq empty -u <url>"""
