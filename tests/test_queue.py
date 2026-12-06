@@ -2,6 +2,8 @@ import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
+from redis.exceptions import ResponseError
+
 from rq import Queue, Retry
 from rq.exceptions import DuplicateJobError
 from rq.job import Job, JobStatus
@@ -209,6 +211,23 @@ class TestQueue(RQTestCase):
         q = Queue(connection=self.connection)
         q.compact()
         self.assertEqual(q.count, 0)
+
+    def test_compact_missing_key_when_job_arrives(self):
+        """A job pushed between RENAME and the error doesn't make compact() fail."""
+        q = Queue(connection=self.connection)
+        q.enqueue(say_hello)
+        with patch.object(q.connection, 'rename', side_effect=ResponseError('no such key')):
+            q.compact()
+        self.assertEqual(q.count, 1)
+
+    def test_compact_reraises_other_rename_errors(self):
+        """Queue.compact() only treats a missing key as an empty queue."""
+        q = Queue(connection=self.connection)
+        q.enqueue(say_hello)
+        with patch.object(q.connection, 'rename', side_effect=ResponseError('READONLY')):
+            with self.assertRaises(ResponseError):
+                q.compact()
+        self.assertEqual(q.count, 1)
 
     def test_enqueue(self):
         """Enqueueing job onto queues."""

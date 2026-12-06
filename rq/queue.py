@@ -532,10 +532,10 @@ class Queue:
 
         try:
             self.connection.rename(self.key, COMPACT_QUEUE)
-        except ResponseError:
+        except ResponseError as e:
             # RENAME fails if the key doesn't exist. Redis deletes empty lists,
             # so the queue is empty and there is nothing to compact.
-            if self.connection.exists(self.key):
+            if 'no such key' not in str(e).lower():
                 raise
             return
         while True:
