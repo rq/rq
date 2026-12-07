@@ -1,3 +1,17 @@
+### RQ 3.0.1 (Unreleased)
+
+* Workers now fall back to `CLIENT LIST` when redis-py cannot parse a `CLIENT INFO` response. Thanks @anish-yen!
+* Execution heartbeats now restore expired execution records, and `Job.delete()` works even when execution records are missing or incomplete. Thanks @swarnakumar!
+* The worker's scheduler now honors the configured `job_class` and `queue_class`. Thanks @ericdelorefice!
+* `WorkerPool` now passes its configured `job_class` and serializer to the queues it creates. Thanks @ericdelorefice!
+* `Group.get_jobs()` now uses the group's serializer, and `Result.all()` and `Result.fetch_latest()` default to the job's serializer. Thanks @anish-yen!
+* `get_expiration_time()` now returns `None` for jobs that never expire. Thanks @LuisFigueroaG!
+* `RQ_KEY_PREFIX` now accepts `/` in prefixes like `myapp/rq`. Thanks @paltman!
+* The Docker release workflow now pushes GitHub-hosted worker images to `ghcr.io/rq/rq/worker`. Thanks @selwin!
+* Fixed typos in the documentation and docstrings. Thanks @sarankumar1325!
+* Ensure jobs that are rate limited in the same second are enqueued in the right order. Thanks @anish-yen!
+* Fixed Redis connection leak in `get_unique_enqueue_script()`. Thanks @ericdelorefice!
+
 ### RQ 3.0 (2026-10-28)
 
 New Features:

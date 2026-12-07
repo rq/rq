@@ -24,7 +24,7 @@ from rq.results import Result
 from rq.serializers import JSONSerializer
 from rq.utils import as_text, now, utcformat
 from rq.worker import Worker
-from tests import RQTestCase, fixtures, min_redis_version
+from tests import RQTestCase, fixtures
 
 
 def close_test_loop(loop):
@@ -985,7 +985,6 @@ class TestJob(RQTestCase):
 
         assert key == Job.redis_job_namespace_prefix + job_id
 
-    @min_redis_version((5, 0, 0))
     def test_blocking_result_fetch(self):
         # Ensure blocking waits for the time to run the job, but not right up until the timeout.
         job_sleep_seconds = 2
@@ -1007,7 +1006,7 @@ class TestJob(RQTestCase):
 
         job.enqueue_at_front_on_retry = True
         job.enqueue_at_front = False
-        job.ended_at = datetime.utcnow()
+        job.ended_at = now()
         self.assertTrue(job.should_enqueue_at_front())
 
         job.enqueue_at_front_on_retry = False

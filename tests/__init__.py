@@ -8,8 +8,6 @@ from unittest.mock import patch
 import pytest
 from redis import Redis
 
-from rq.utils import get_version
-
 
 def find_empty_redis_database(ssl=False):
     """Tries to connect to a random Redis database (starting from 4), and
@@ -28,14 +26,6 @@ def find_empty_redis_database(ssl=False):
             return testconn
         testconn.close()
     assert False, 'No empty Redis database found to run tests in.'
-
-
-def min_redis_version(ver: tuple[int, ...]):
-    ver_str = '.'.join(map(str, ver))
-    with Redis() as conn:
-        redis_version = get_version(conn)
-
-    return unittest.skipIf(redis_version < ver, f'Skip if Redis server < {ver_str}')
 
 
 def slow(f):
