@@ -9,17 +9,17 @@ from redis.client import Pipeline
 
 from .defaults import RQ_KEY_PREFIX
 from .job import Job, JobStatus
-from .throttle import THROTTLE_HORIZON_MS
+from .time_based_rate_limit import TIME_BASED_HORIZON_MS
 from .utils import as_text, ceildiv, current_timestamp, now, utcformat
 
 
 class RateLimitMode(IntEnum):
     CONCURRENCY = 1
-    THROTTLE = 2
+    TIME_BASED = 2
 
 
 class RateLimit:
-    """Defines a rate limit for jobs: either a concurrency limit, or a throttle
+    """Defines a rate limit for jobs: either a concurrency limit, or a time-based limit
     of `max` jobs per `duration`.
 
     Args:
@@ -41,12 +41,12 @@ class RateLimit:
     ):
         if not key:
             raise ValueError('key must not be empty')
-        # Either throttle argument selects throttle mode, so a missing partner gets a throttle error.
+        # Either `max` or `duration` selects time-based mode, so passing only one raises a time-based error.
         if max is not None or duration is not None:
-            self.mode = RateLimitMode.THROTTLE
+            self.mode = RateLimitMode.TIME_BASED
         else:
             self.mode = RateLimitMode.CONCURRENCY
-        if concurrency is not None and self.mode == RateLimitMode.THROTTLE:
+        if concurrency is not None and self.mode == RateLimitMode.TIME_BASED:
             raise ValueError('pass either concurrency, or max and duration, not both')
 
         self.key = key
@@ -73,7 +73,7 @@ class RateLimit:
             raise ValueError('duration must be positive')
         # Round up so the interval never falls below duration / max.
         self.interval_ms = ceildiv(self.duration // timedelta(microseconds=1), max * 1000)
-        if self.interval_ms >= THROTTLE_HORIZON_MS:
+        if self.interval_ms >= TIME_BASED_HORIZON_MS:
             raise ValueError('duration / max is too large')
 
 

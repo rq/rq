@@ -1,6 +1,6 @@
-"""Throttle rate limits: jobs sharing a key become eligible at most once per interval.
+"""Time-based rate limits: jobs sharing a key become eligible at most once per interval.
 
-Each throttle key has one Redis string, `rq:throttle:{key}`: the key's next eligible time in
+Each rate limit key has one Redis string, `rq:time-based-rl:{key}`: the key's next eligible time in
 integer milliseconds, expiring at that time. A reservation takes the later of Redis TIME and
 the next eligible time, then advances it by one interval (GCRA with zero tolerance).
 """
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
 # 10000-01-01 UTC in ms. Scheduled scores must stay within `datetime`'s range, since
 # `ScheduledJobRegistry.get_scheduled_time()` converts them to one.
-THROTTLE_HORIZON_MS = 253_402_300_800_000
+TIME_BASED_HORIZON_MS = 253_402_300_800_000
 
 
 class ReservationResult(IntEnum):
@@ -43,7 +43,7 @@ def _reservation_script(precheck: str, writes: str) -> str:
     `writes`. Every rejection returns before the first write; `writes` should keep the order
     place_job, job hash, mark_job, commit_next_eligible, so a failed placement leaves nothing.
 
-    KEYS: throttle_key, queue_key, scheduled_key, job_key, dependents_key, dependencies_key,
+    KEYS: time_based_key, queue_key, scheduled_key, job_key, dependents_key, dependencies_key,
         then one key of the caller's
     ARGV: interval_ms, job_id, at_front ('1' or '0'), enqueued_at, ttl (-1 for none), then
         the caller's arguments
@@ -64,7 +64,7 @@ if stored_next_eligible then
     if next_eligible_ms > now_ms then eligible_at_ms = next_eligible_ms end
 end
 local new_next_eligible_ms = eligible_at_ms + interval_ms
-if new_next_eligible_ms >= {THROTTLE_HORIZON_MS} then return -2 end -- HORIZON_EXCEEDED
+if new_next_eligible_ms >= {TIME_BASED_HORIZON_MS} then return -2 end -- HORIZON_EXCEEDED
 local is_queued = eligible_at_ms == now_ms
 
 local function place_job()
@@ -102,7 +102,7 @@ return 1 -- SCHEDULED
 """
 
 
-# Save a new throttled job, then queue or schedule it.
+# Save a new time-based rate-limited job, then queue or schedule it.
 # KEYS[7]: queues_key (rq:queues). ARGV[6:]: the job hash's field/value pairs.
 ENQUEUE_SCRIPT = _reservation_script(
     precheck="""
@@ -139,16 +139,16 @@ commit_next_eligible()
 )
 
 
-def throttle_key(key: str) -> str:
-    """The Redis key holding a throttle's next eligible time."""
-    return f'{RQ_KEY_PREFIX}:throttle:{key}'
+def time_based_key(key: str) -> str:
+    """The Redis key holding a time-based rate limit's next eligible time."""
+    return f'{RQ_KEY_PREFIX}:time-based-rl:{key}'
 
 
 def _reservation_keys_and_args(queue: Queue, job: Job, enqueued_at: datetime) -> tuple[list, list]:
     """KEYS and ARGV shared by the reservation scripts."""
     assert job.rate_limit_key and job.rate_limit_interval_ms
     keys = [
-        throttle_key(job.rate_limit_key),
+        time_based_key(job.rate_limit_key),
         queue.key,
         queue.scheduled_job_registry.key,
         job.key,
@@ -170,9 +170,11 @@ def _update_job_from_reservation(job: Job, result: ReservationResult, enqueued_a
     if result == ReservationResult.DUPLICATE:
         raise DuplicateJobError(f"Job with ID '{job.id}' already exists")
     if result == ReservationResult.HORIZON_EXCEEDED:
-        raise ValueError(f'Throttle {job.rate_limit_key!r} is reserved too far ahead to schedule job {job.id}')
+        raise ValueError(
+            f'Time-based rate limit {job.rate_limit_key!r} is reserved too far ahead to schedule job {job.id}'
+        )
     if result == ReservationResult.INVALID_NEXT_ELIGIBLE:
-        raise ValueError(f'Throttle {job.rate_limit_key!r} has a malformed next eligible time in Redis')
+        raise ValueError(f'Time-based rate limit {job.rate_limit_key!r} has a malformed next eligible time in Redis')
     if result == ReservationResult.QUEUED:
         job._status = JobStatus.QUEUED
         job.enqueued_at = enqueued_at

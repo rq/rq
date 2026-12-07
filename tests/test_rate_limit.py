@@ -6,7 +6,7 @@ from unittest import mock
 from redis import WatchError
 from redis.client import Pipeline
 
-from rq import throttle
+from rq import time_based_rate_limit
 from rq.exceptions import DuplicateJobError, InvalidJobOperation
 from rq.executions import Execution, ExecutionRegistry
 from rq.job import Job, JobStatus, Retry
@@ -15,7 +15,7 @@ from rq.rate_limit import RateLimit, RateLimitMode, RateLimitRegistry, release_s
 from rq.registry import ScheduledJobRegistry, StartedJobRegistry
 from rq.repeat import Repeat
 from rq.scheduler import RQScheduler
-from rq.throttle import THROTTLE_HORIZON_MS, throttle_key
+from rq.time_based_rate_limit import TIME_BASED_HORIZON_MS, time_based_key
 from rq.utils import now
 from rq.worker import SimpleWorker
 from tests import RQTestCase
@@ -44,10 +44,10 @@ class TestRateLimit(unittest.TestCase):
         with self.assertRaises(ValueError):
             RateLimit(key='test', concurrency=1.5)
 
-    def test_throttle_mode(self):
-        """Throttle mode derives a whole-millisecond interval, rounded up."""
+    def test_time_based_mode(self):
+        """Time-based mode derives a whole-millisecond interval, rounded up."""
         rate_limit = RateLimit('test', max=10, duration=1)
-        self.assertEqual(rate_limit.mode, RateLimitMode.THROTTLE)
+        self.assertEqual(rate_limit.mode, RateLimitMode.TIME_BASED)
         self.assertIsNone(rate_limit.concurrency)
         self.assertEqual(rate_limit.interval_ms, 100)
         self.assertEqual(RateLimit('test', max=3, duration=timedelta(seconds=1)).interval_ms, 334)
@@ -56,7 +56,7 @@ class TestRateLimit(unittest.TestCase):
         # 0.75 µs rounds to 1 µs, then up to 1 ms
         self.assertEqual(RateLimit('test', max=1, duration=0.75e-6).interval_ms, 1)
 
-    def test_invalid_throttle_mode_raises(self):
+    def test_invalid_time_based_mode_raises(self):
         """Mixed modes, booleans and out-of-range durations raise ValueError."""
         with self.assertRaises(ValueError):
             RateLimit('test', concurrency=2, max=10, duration=1)
@@ -70,7 +70,7 @@ class TestRateLimit(unittest.TestCase):
         with self.assertRaises(ValueError):
             RateLimit('test', max=1, duration=0.4e-6)
         with self.assertRaises(ValueError):
-            RateLimit('test', max=1, duration=timedelta(milliseconds=THROTTLE_HORIZON_MS))
+            RateLimit('test', max=1, duration=timedelta(milliseconds=TIME_BASED_HORIZON_MS))
 
 
 class TestRateLimitJob(RQTestCase):
@@ -88,10 +88,10 @@ class TestRateLimitJob(RQTestCase):
         self.assertEqual(fetched.rate_limit_concurrency, 3)
 
         queue = Queue(connection=self.connection)
-        throttled_job = queue.create_job(say_hello, rate_limit=RateLimit('my_key', max=3, duration=1))
-        throttled_job.save()
+        time_based_job = queue.create_job(say_hello, rate_limit=RateLimit('my_key', max=3, duration=1))
+        time_based_job.save()
 
-        fetched = Job.fetch(throttled_job.id, connection=self.connection)
+        fetched = Job.fetch(time_based_job.id, connection=self.connection)
         self.assertEqual(fetched.rate_limit_key, 'my_key')
         self.assertIsNone(fetched.rate_limit_concurrency)
         self.assertEqual(fetched.rate_limit_interval_ms, 334)
@@ -102,18 +102,18 @@ class TestRateLimitJob(RQTestCase):
         job.rate_limit_key = 'key'
         self.assertFalse(job.has_rate_limit)
         self.assertFalse(job.has_concurrency_rate_limit)
-        self.assertFalse(job.has_throttle_rate_limit)
+        self.assertFalse(job.has_time_based_rate_limit)
 
         job.rate_limit_concurrency = 2
         self.assertTrue(job.has_rate_limit)
         self.assertTrue(job.has_concurrency_rate_limit)
-        self.assertFalse(job.has_throttle_rate_limit)
+        self.assertFalse(job.has_time_based_rate_limit)
 
         job.rate_limit_concurrency = None
         job.rate_limit_interval_ms = 100
         self.assertTrue(job.has_rate_limit)
         self.assertFalse(job.has_concurrency_rate_limit)
-        self.assertTrue(job.has_throttle_rate_limit)
+        self.assertTrue(job.has_time_based_rate_limit)
 
     def test_release_slot(self):
         """A rate-limited job releases its slot unless queued or started, returning the promoted job ids."""
@@ -1293,16 +1293,16 @@ class TestRateLimitRetry(RQTestCase):
         self.assertIn(job2.id, registry.get_allowed_job_ids())
 
 
-class TestThrottleEnqueue(RQTestCase):
-    """Test throttle reservation through Queue.enqueue()."""
+class TestTimeBasedEnqueue(RQTestCase):
+    """Test time-based reservation through Queue.enqueue()."""
 
     def setUp(self):
         super().setUp()
         self.queue = Queue('default', connection=self.connection)
-        self.throttle_key = throttle_key('test')
+        self.time_based_key = time_based_key('test')
 
     def get_next_eligible_ms(self) -> int:
-        return int(self.connection.get(self.throttle_key))
+        return int(self.connection.get(self.time_based_key))
 
     def get_redis_time_ms(self) -> int:
         seconds, microseconds = self.connection.time()
@@ -1360,16 +1360,16 @@ class TestThrottleEnqueue(RQTestCase):
         rate_limit = RateLimit('test', max=1, duration=60)
 
         seeded_next_eligible_ms = self.get_redis_time_ms() + 10 * 60_000
-        self.connection.set(self.throttle_key, seeded_next_eligible_ms)
+        self.connection.set(self.time_based_key, seeded_next_eligible_ms)
         job = self.queue.enqueue(say_hello, rate_limit=rate_limit)
         self.assertEqual(self.get_scheduled_ms(job), seeded_next_eligible_ms)
 
-        self.connection.set(self.throttle_key, self.get_redis_time_ms() - 1000)
+        self.connection.set(self.time_based_key, self.get_redis_time_ms() - 1000)
         job = self.queue.enqueue(say_hello, rate_limit=rate_limit)
         self.assertEqual(job.get_status(), JobStatus.QUEUED)
 
-    def test_throttle_key_expires_at_next_eligible_time(self):
-        """The throttle key expires at the next eligible time it stores."""
+    def test_time_based_key_expires_at_next_eligible_time(self):
+        """The time-based key expires at the next eligible time it stores."""
         rate_limit = RateLimit('test', max=1, duration=60)
         self.queue.enqueue(say_hello, rate_limit=rate_limit)
         self.queue.enqueue(say_hello, rate_limit=rate_limit)
@@ -1377,7 +1377,7 @@ class TestThrottleEnqueue(RQTestCase):
 
         expires_at_ms = self.get_next_eligible_ms()
         before_ms = self.get_redis_time_ms()
-        pttl = self.connection.pttl(self.throttle_key)
+        pttl = self.connection.pttl(self.time_based_key)
         after_ms = self.get_redis_time_ms()
         # PTTL is measured at some Redis time between the two readings.
         self.assertGreaterEqual(pttl, expires_at_ms - after_ms)
@@ -1407,14 +1407,14 @@ class TestThrottleEnqueue(RQTestCase):
         self.assertEqual({later - earlier for earlier, later in zip(scores, scores[1:])}, {60_000})
 
     def test_duplicate_job_id(self):
-        """A live id raises DuplicateJobError and leaves the throttle and the original job unchanged."""
+        """A live id raises DuplicateJobError and leaves the next eligible time and the original job unchanged."""
         rate_limit = RateLimit('test', max=1, duration=60)
 
         job = self.queue.enqueue(say_hello, job_id='dup', rate_limit=rate_limit)
-        self.connection.set(self.throttle_key, THROTTLE_HORIZON_MS - 1)
+        self.connection.set(self.time_based_key, TIME_BASED_HORIZON_MS - 1)
         with self.assertRaises(DuplicateJobError):
             self.queue.enqueue(say_hello, 'other', job_id='dup', rate_limit=rate_limit)
-        self.assertEqual(self.get_next_eligible_ms(), THROTTLE_HORIZON_MS - 1)
+        self.assertEqual(self.get_next_eligible_ms(), TIME_BASED_HORIZON_MS - 1)
         self.assertEqual(Job.fetch('dup', connection=self.connection).args, ())
         self.assertEqual(self.queue.job_ids, [job.id])
 
@@ -1438,15 +1438,15 @@ class TestThrottleEnqueue(RQTestCase):
         """A next eligible time past the horizon or a malformed one raises ValueError without saving the job."""
         rate_limit = RateLimit('test', max=1, duration=60)
 
-        self.connection.set(self.throttle_key, THROTTLE_HORIZON_MS - 1)
+        self.connection.set(self.time_based_key, TIME_BASED_HORIZON_MS - 1)
         with self.assertRaises(ValueError):
             self.queue.enqueue(say_hello, job_id='rejected', rate_limit=rate_limit)
-        self.assertEqual(self.get_next_eligible_ms(), THROTTLE_HORIZON_MS - 1)
+        self.assertEqual(self.get_next_eligible_ms(), TIME_BASED_HORIZON_MS - 1)
 
-        self.connection.set(self.throttle_key, 'invalid')
+        self.connection.set(self.time_based_key, 'invalid')
         with self.assertRaises(ValueError):
             self.queue.enqueue(say_hello, job_id='rejected', rate_limit=rate_limit)
-        self.assertEqual(self.connection.get(self.throttle_key), b'invalid')
+        self.assertEqual(self.connection.get(self.time_based_key), b'invalid')
 
         self.assertFalse(self.connection.exists(Job.key_for('rejected')))
         self.assertEqual(self.queue.job_ids, [])
@@ -1472,7 +1472,7 @@ class TestThrottleEnqueue(RQTestCase):
 
         with self.assertRaises(ValueError):
             PrefixedQueue('default', connection=self.connection).enqueue(say_hello, rate_limit=rate_limit)
-        self.assertFalse(self.connection.exists(self.throttle_key))
+        self.assertFalse(self.connection.exists(self.time_based_key))
 
     def test_at_front_with_unfinished_parent(self):
         """at_front survives deferral, putting the dependent at the head of the queue once promoted."""
@@ -1488,7 +1488,7 @@ class TestThrottleEnqueue(RQTestCase):
         self.assertEqual(self.queue.job_ids, [child_job.id, parent_job.id, other_job.id])
 
     def make_ready_dependent(self, rate_limit: RateLimit) -> Job:
-        """Enqueue a throttled dependent of a plain job, then finish the parent so the dependent is ready."""
+        """Enqueue a rate-limited dependent of a plain job, then finish the parent so the dependent is ready."""
         parent_job = self.queue.enqueue(say_hello)
         child_job = self.queue.enqueue(say_hello, depends_on=parent_job, rate_limit=rate_limit)
         parent_job._status = JobStatus.FINISHED
@@ -1497,7 +1497,7 @@ class TestThrottleEnqueue(RQTestCase):
         return child_job
 
     def test_scheduler_promotes_without_reserving_again(self):
-        """A due throttled job is queued by the scheduler without reserving again."""
+        """A due time-based rate-limited job is queued by the scheduler without reserving again."""
         rate_limit = RateLimit('test', max=1, duration=60)
         self.queue.enqueue(say_hello, rate_limit=rate_limit)
         scheduled_job = self.queue.enqueue(say_hello, rate_limit=rate_limit)
@@ -1513,7 +1513,7 @@ class TestThrottleEnqueue(RQTestCase):
         self.assertEqual(self.get_next_eligible_ms(), next_eligible_ms)
 
     def test_ready_dependent_is_reserved(self):
-        """A ready dependent is reserved: scheduled at the next eligible time while the throttle is busy."""
+        """A ready dependent is reserved: scheduled at the next eligible time while the key is reserved ahead."""
         rate_limit = RateLimit('test', max=1, duration=60)
         self.queue.enqueue(say_hello, rate_limit=rate_limit)
         child_job = self.make_ready_dependent(rate_limit)
@@ -1531,12 +1531,12 @@ class TestThrottleEnqueue(RQTestCase):
     def test_rejected_ready_dependent_stays_ready(self):
         """A rejected reservation leaves the dependent ready in ReadyJobRegistry and doesn't return it."""
         child_job = self.make_ready_dependent(RateLimit('test', max=1, duration=60))
-        self.connection.set(self.throttle_key, THROTTLE_HORIZON_MS - 1)
+        self.connection.set(self.time_based_key, TIME_BASED_HORIZON_MS - 1)
 
         self.assertEqual(self.queue.ready_job_registry.enqueue_jobs([child_job.id]), [])
         self.assertEqual(child_job.get_status(), JobStatus.READY_TO_ENQUEUE)
         self.assertIn(child_job.id, self.queue.ready_job_registry)
-        self.assertEqual(self.get_next_eligible_ms(), THROTTLE_HORIZON_MS - 1)
+        self.assertEqual(self.get_next_eligible_ms(), TIME_BASED_HORIZON_MS - 1)
 
     def test_ready_script_drops_entry_without_job(self):
         """A ready entry whose job hash is gone is removed without reserving or pushing anything."""
@@ -1544,8 +1544,8 @@ class TestThrottleEnqueue(RQTestCase):
         self.queue.ready_job_registry.add(job)
 
         with self.connection.pipeline() as pipeline:
-            self.assertFalse(throttle.enqueue_ready_job(self.queue, job, pipeline))
+            self.assertFalse(time_based_rate_limit.enqueue_ready_job(self.queue, job, pipeline))
 
         self.assertNotIn(job.id, self.queue.ready_job_registry)
         self.assertEqual(self.queue.job_ids, [])
-        self.assertFalse(self.connection.exists(self.throttle_key))
+        self.assertFalse(self.connection.exists(self.time_based_key))

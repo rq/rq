@@ -11,7 +11,7 @@ from redis.exceptions import WatchError
 
 from rq.serializers import resolve_serializer
 
-from . import throttle
+from . import time_based_rate_limit
 from .callbacks import execute_failure_callback
 from .connections import get_connection_kwargs
 from .defaults import DEFAULT_FAILURE_TTL, FORMAT_KEY_PREFIX
@@ -587,7 +587,7 @@ class ReadyJobRegistry(BaseRegistry):
         For each id, the job is read under WATCH:
           - if the job no longer exists, belongs to another queue or its status is no longer
             READY_TO_ENQUEUE, remove the stale entry inside the watched transaction;
-          - otherwise remove from the registry and enqueue atomically. A throttled job is
+          - otherwise remove from the registry and enqueue atomically. A time-based rate-limited job is
             reserved first and returned queued or scheduled; if the reservation is rejected
             it stays in the registry and isn't returned.
         """
@@ -625,9 +625,9 @@ class ReadyJobRegistry(BaseRegistry):
                         pipe.execute()
                         continue
 
-                    if job.has_throttle_rate_limit:
+                    if job.has_time_based_rate_limit:
                         # Rejected reservations remain ready for cleanup.
-                        if not throttle.enqueue_ready_job(queue, job, pipe):
+                        if not time_based_rate_limit.enqueue_ready_job(queue, job, pipe):
                             continue
                     else:
                         pipe.multi()

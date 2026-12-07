@@ -597,12 +597,12 @@ class Job:
         return bool(self.rate_limit_key and self.rate_limit_concurrency)
 
     @property
-    def has_throttle_rate_limit(self) -> bool:
+    def has_time_based_rate_limit(self) -> bool:
         return bool(self.rate_limit_key and self.rate_limit_interval_ms)
 
     @property
     def has_rate_limit(self) -> bool:
-        return self.has_concurrency_rate_limit or self.has_throttle_rate_limit
+        return self.has_concurrency_rate_limit or self.has_time_based_rate_limit
 
     def should_enqueue_at_front(self) -> bool:
         """returns true when the argument enqueue_at_front_on_retry is true and the job has been executed at least once

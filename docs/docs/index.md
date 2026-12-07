@@ -80,10 +80,8 @@ results are kept. Expired jobs will be automatically deleted. Defaults to 500 se
 * `on_success` allows you to run a function after a job completes successfully
 * `on_failure` allows you to run a function after a job fails
 * `on_stopped` allows you to run a function after a job is stopped
-* `unique`: when set to `True`, prevents duplicate jobs with the same `job_id` from being enqueued.
-See [Unique Jobs](#unique-jobs) below.
-* `rate_limit` limits how many jobs sharing a key may be queued or executing.
-See [Concurrency Rate Limits](#concurrency-rate-limits) below.
+* `unique`: when `True`, prevents duplicate jobs with the same `job_id` from being enqueued. See [Unique Jobs](#unique-jobs) below.
+* `rate_limit` limits how many jobs are enqueued. See [Rate Limiting](#rate-limiting) below.
 * `args` and `kwargs`: use these to explicitly pass arguments and keyword to the
   underlying job function. This is useful if your function happens to have
   conflicting argument names with RQ, for example `description` or `ttl`.
@@ -226,11 +224,23 @@ job = queue.enqueue_in(timedelta(minutes=30), my_task, job_id='scheduled-task', 
 **Limitations:**
 - `unique=True` is not supported with job dependencies (`depends_on`).
 
+## Rate Limiting
+
+`RateLimit` limits jobs sharing a `key` across all queues in the same database. It has two modes:
+
+* [Concurrency](#concurrency-rate-limits): `RateLimit(key, concurrency=n)` holds back new
+  jobs while `n` jobs sharing the key are queued or executing.
+* [Time-based](#time-based-rate-limits): `RateLimit(key, max=n, duration=d)` spreads jobs
+  evenly over time, enqueueing at most `max` eligible per `duration`.
+
+Both modes control when jobs reach the queue. A job over the limit is held back and placed
+on its queue once the limit allows; from there, workers run it as usual.
+
 ### Concurrency Rate Limits
 _New in version 3.0._
 
-Use `RateLimit` to cap how many jobs sharing a key may be queued or executing at
-the same time:
+Pass `concurrency` to hold back new jobs while that many jobs sharing a key are queued
+or executing:
 
 ```python
 from redis import Redis
@@ -249,15 +259,52 @@ not placed on a queue until one of the first two jobs releases its slot. Waiting
 jobs are admitted in enqueue order, and `at_front=True` still controls where an
 admitted job is placed on its queue.
 
-The key identifies the shared limit across all workers and queues using the same
-Redis database. A key has one concurrency setting, so every producer using that
-key must use the same `concurrency` value. If they differ, the key can admit as
-many jobs as the largest value.
+A key has one concurrency setting: if producers pass different `concurrency` values,
+the key can admit as many jobs as the largest value.
 
 Rate limits also apply when scheduled jobs become due and when job dependencies
 are satisfied. An immediate retry or repeat keeps its slot; a scheduled one
 releases it and re-acquires one when due. Completion, failure, cancellation or
 deletion releases the slot and admits the next waiting job.
+
+### Time-Based Rate Limits
+_New in version 4.0._
+
+Pass `max` and `duration` to spread jobs sharing a key evenly over time. At most `max`
+jobs become eligible per `duration`, given in seconds or as a `timedelta`:
+
+```python
+from datetime import timedelta
+
+from redis import Redis
+from rq import Queue, RateLimit
+
+from tasks import send_email
+
+queue = Queue(connection=Redis())
+rate_limit = RateLimit(key='emails', max=10, duration=timedelta(minutes=1))
+
+job_1 = queue.enqueue(send_email, 1, rate_limit=rate_limit)
+job_2 = queue.enqueue(send_email, 2, rate_limit=rate_limit)
+job_3 = queue.enqueue(send_email, 3, rate_limit=rate_limit)
+```
+
+Eligible times are spaced `duration / max` apart, rounded up to the millisecond, so this
+key admits one job every 6 seconds rather than 10 at once. `job_1` is `queued` right away.
+`job_2` and `job_3` are `scheduled` 6 and 12 seconds later in the queue's
+`ScheduledJobRegistry`, so a worker must run [with the scheduler](/docs/scheduling/) to
+move them onto the queue.
+
+The scheduler checks once a second, so jobs eligible less than a second apart can reach
+the queue together: with `max=5, duration=1`, jobs eligible 200 ms apart arrive in the
+same check.
+
+Each job advances the key by its own interval, so producers passing different `max` or
+`duration` values get uneven spacing.
+
+Retries, repeats and requeued failed jobs skip the rate limit, and canceling or
+deleting a scheduled job doesn't give its time back.  `enqueue_at()` and `enqueue_in()`
+are not supported.
 
 ## Job dependencies
 

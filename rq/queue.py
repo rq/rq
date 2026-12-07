@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
     from .job import Retry
 
-from . import throttle
+from . import time_based_rate_limit
 from .callbacks import Callback, execute_failure_callback, execute_success_callback
 from .defaults import DEFAULT_RESULT_TTL, RQ_KEY_PREFIX
 from .dependency import Dependency
@@ -692,7 +692,7 @@ class Queue:
                     # passed in a pipeline since Queue#create_job
                     # is called from within this method.
                     pipe.watch(job.dependencies_key)
-                    if job.has_throttle_rate_limit:
+                    if job.has_time_based_rate_limit:
                         # Saving as deferred below would overwrite a live job; the reservation
                         # script rejects duplicates only for jobs it saves itself.
                         pipe.watch(job.key)
@@ -1182,9 +1182,9 @@ class Queue:
             kwargs,
             webhooks,
         ) = Queue.parse_args(f, *args, **kwargs)
-        # A throttle's single next eligible time can't take an out-of-order future reservation.
-        if rate_limit and rate_limit.mode == RateLimitMode.THROTTLE:
-            raise ValueError('enqueue_at and enqueue_in are not supported with throttle rate limits')
+        # A time-based rate limit's single next eligible time can't take an out-of-order future reservation.
+        if rate_limit and rate_limit.mode == RateLimitMode.TIME_BASED:
+            raise ValueError('enqueue_at and enqueue_in are not supported with time-based rate limits')
         job = self.create_job(
             f,
             status=JobStatus.SCHEDULED,
@@ -1283,7 +1283,7 @@ class Queue:
             ValueError: If the job is rate limited and its class or this queue's class overrides
                 the default key prefix
             ValueError: If the job is rate limited and a pipeline is given
-            DuplicateJobError: If the job is throttled and its id already exists
+            DuplicateJobError: If the job has a time-based rate limit and its id already exists
         """
         self._check_rate_limit_namespace(job)
         if unique and not job._id:
@@ -1299,15 +1299,15 @@ class Queue:
         if job.has_rate_limit and pipeline is not None:
             raise ValueError('rate-limited jobs cannot be enqueued with a pipeline')
         # Persisted with a deferred job so its later reservation pushes it to the front.
-        if at_front and job.has_throttle_rate_limit:
+        if at_front and job.has_time_based_rate_limit:
             job.enqueue_at_front = True
 
         job.origin = self.name
         job = self.setup_dependencies(job, pipeline=pipeline)
         is_deferred = job.get_status(refresh=False) == JobStatus.DEFERRED
-        # The throttle script registers the queue itself.
-        if job.has_throttle_rate_limit and not is_deferred:
-            return self._enqueue_throttled_job(job)
+        # The time-based rate limit script registers the queue itself.
+        if job.has_time_based_rate_limit and not is_deferred:
+            return self._enqueue_time_based_job(job)
         # Add Queue key set
         pipe = pipeline if pipeline is not None else self.connection.pipeline()
         pipe.sadd(self.redis_queues_keys, self.key)
@@ -1329,7 +1329,7 @@ class Queue:
         ):
             raise ValueError('rate_limit is not supported with custom job or queue key prefixes')
 
-    def _enqueue_throttled_job(self, job: Job) -> Job:
+    def _enqueue_time_based_job(self, job: Job) -> Job:
         """Reserve the job's eligibility time and save it in one script: queued if eligible now,
         otherwise scheduled in this queue's `ScheduledJobRegistry` for the scheduler to promote.
 
@@ -1344,7 +1344,7 @@ class Queue:
         if job.timeout is None:
             job.timeout = self._default_timeout
 
-        throttle.enqueue_job(self, job)
+        time_based_rate_limit.enqueue_job(self, job)
         return job
 
     def _enqueue_rate_limited_job(self, job: Job, pipeline: Pipeline | None = None, at_front: bool = False) -> Job:
