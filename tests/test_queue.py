@@ -16,7 +16,7 @@ from rq.registry import (
 from rq.results import Result
 from rq.serializers import JSONSerializer
 from rq.worker import Worker
-from tests import RQTestCase, min_redis_version
+from tests import RQTestCase
 from tests.fixtures import echo, say_hello
 
 
@@ -278,7 +278,6 @@ class TestQueue(RQTestCase):
         self.assertEqual(job.origin, barq.name)
         self.assertEqual(job.args[0], 'for Bar', 'Bar should be dequeued second.')
 
-    @min_redis_version((6, 2, 0))
     def test_dequeue_any_reliable(self):
         """Dequeueing job from a single queue moves job to intermediate queue."""
         foo_queue = Queue('foo', connection=self.connection)
@@ -301,7 +300,6 @@ class TestQueue(RQTestCase):
         # After job is dequeued, the job ID is in the intermediate queue
         self.assertEqual(self.connection.lpos(foo_queue.intermediate_queue_key, job.id), 1)
 
-    @min_redis_version((6, 2, 0))
     def test_intermediate_queue(self):
         """Job should be stuck in intermediate queue if execution fails after dequeued."""
         queue = Queue('foo', connection=self.connection)
