@@ -381,29 +381,14 @@ class Queue:
     def get_job_position(self, job_or_id: Job | str) -> int | None:
         """Returns the position of a job within the queue
 
-        Using Redis before 6.0.6 and redis-py before 3.5.4 has a complexity of
-        worse than O(N) and should not be used for very long job queues. Redis
-        and redis-py version afterwards should support the LPOS command
-        handling job positions within Redis c implementation.
-
         Args:
             job_or_id (Union[Job, str]): The Job instance or Job ID
 
         Returns:
-            _type_: _description_
+            int | None: The job's position, or None if it isn't in the queue
         """
         job_id = cast(str, job_or_id.id if isinstance(job_or_id, self.job_class) else job_or_id)
-
-        if self.get_redis_server_version() >= (6, 0, 6):
-            try:
-                return self.connection.lpos(self.key, job_id)
-            except AttributeError:
-                # not yet implemented by redis-py
-                pass
-
-        if job_id in self.job_ids:
-            return self.job_ids.index(job_id)
-        return None
+        return cast(int | None, self.connection.lpos(self.key, job_id))
 
     def get_job_ids(self, offset: int = 0, length: int = -1) -> list[str]:
         """Returns a slice of job IDs in the queue.

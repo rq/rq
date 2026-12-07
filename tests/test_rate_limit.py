@@ -6,7 +6,6 @@ from unittest import mock
 from redis import WatchError
 from redis.client import Pipeline
 
-from rq import time_based_rate_limit
 from rq.exceptions import DuplicateJobError, InvalidJobOperation
 from rq.executions import Execution, ExecutionRegistry
 from rq.job import Job, JobStatus, Retry
@@ -1537,15 +1536,3 @@ class TestTimeBasedEnqueue(RQTestCase):
         self.assertEqual(child_job.get_status(), JobStatus.READY_TO_ENQUEUE)
         self.assertIn(child_job.id, self.queue.ready_job_registry)
         self.assertEqual(self.get_next_eligible_ms(), TIME_BASED_HORIZON_MS - 1)
-
-    def test_ready_script_drops_entry_without_job(self):
-        """A ready entry whose job hash is gone is removed without reserving or pushing anything."""
-        job = self.queue.create_job(say_hello, rate_limit=RateLimit('test', max=1, duration=60))
-        self.queue.ready_job_registry.add(job)
-
-        with self.connection.pipeline() as pipeline:
-            self.assertFalse(time_based_rate_limit.enqueue_ready_job(self.queue, job, pipeline))
-
-        self.assertNotIn(job.id, self.queue.ready_job_registry)
-        self.assertEqual(self.queue.job_ids, [])
-        self.assertFalse(self.connection.exists(self.time_based_key))

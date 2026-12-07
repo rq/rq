@@ -17,8 +17,13 @@ RUN apt-get update && \
     libreadline-dev \
     libffi-dev \
     wget \
+    gpg \
     software-properties-common && \
     add-apt-repository ppa:deadsnakes/ppa && \
+    # Ubuntu 22.04 ships Redis 6.0, below RQ's minimum of 6.2.
+    wget -qO- https://packages.redis.io/gpg | gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg && \
+    echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb jammy main" \
+        > /etc/apt/sources.list.d/redis.list && \
     apt-get update
 
 RUN apt-get install -y \

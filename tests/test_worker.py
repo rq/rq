@@ -29,7 +29,7 @@ from rq.suspension import resume, suspend
 from rq.utils import as_text, now
 from rq.version import VERSION
 from rq.worker import HerokuWorker, RandomWorker, RoundRobinWorker, WorkerStatus
-from tests import RQTestCase, find_empty_redis_database, min_redis_version, slow
+from tests import RQTestCase, find_empty_redis_database, slow
 from tests.fixtures import (
     CustomJob,
     access_self,
@@ -188,7 +188,6 @@ class TestWorker(RQTestCase):
         mock_client_setname.assert_called_once_with(w.name)
         self.assertEqual(w.ip_address, 'unknown')
 
-    @min_redis_version((6, 2, 0))
     def test_create_worker_reads_own_address_with_client_info(self):
         """Worker creation asks for its own connection instead of listing every client."""
         q = Queue('foo', connection=self.connection)
@@ -1159,7 +1158,6 @@ class TestWorker(RQTestCase):
         self.assertEqual(job.worker_name, worker.name)
         self.assertEqual(self.connection.ttl(job.key), -1)
 
-    @min_redis_version((6, 2, 0))
     def test_prepare_job_execution_removes_key_from_intermediate_queue(self):
         """Prepare job execution removes job from intermediate queue."""
         queue = Queue(connection=self.connection)
@@ -1172,7 +1170,6 @@ class TestWorker(RQTestCase):
         self.assertIsNone(self.connection.lpos(queue.intermediate_queue_key, job.id))
         self.assertEqual(queue.count, 0)
 
-    @min_redis_version((6, 2, 0))
     def test_work_removes_key_from_intermediate_queue(self):
         """Worker removes job from intermediate queue."""
         queue = Queue(connection=self.connection)

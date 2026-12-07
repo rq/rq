@@ -626,9 +626,8 @@ class ReadyJobRegistry(BaseRegistry):
                         continue
 
                     if job.has_time_based_rate_limit:
-                        # Rejected reservations remain ready for cleanup.
-                        if not time_based_rate_limit.enqueue_ready_job(queue, job, pipe):
-                            continue
+                        # A rejected reservation raises, leaving the job ready for cleanup.
+                        time_based_rate_limit.enqueue_ready_job(queue, job, pipe)
                     else:
                         pipe.multi()
                         self.remove(job, pipeline=pipe)
