@@ -390,6 +390,7 @@ class TestWorker(RQTestCase):
 
         # Now we try to run the job...
         w = Worker([q], connection=self.connection)
+        w.register_birth()
         job, queue = w.dequeue_job_and_maintain_ttl(10)
         execution = w.prepare_execution(job)
         w.perform_job(job, queue, execution)
@@ -963,6 +964,7 @@ class TestWorker(RQTestCase):
         """Not passing a timeout should return immediately with None as a result"""
         q = Queue(connection=self.connection)
         w = Worker([q])
+        w.register_birth()
 
         self.assertIsNone(w.dequeue_job_and_maintain_ttl(None))
 
@@ -1491,6 +1493,7 @@ class TestWorker(RQTestCase):
         """Check that log_job_description True causes job lifespan to be logged on dequeue."""
         q = Queue(connection=self.connection)
         w = Worker([q], connection=self.connection)
+        w.register_birth()
         q.enqueue(say_hello, args=('Frank',), result_ttl=10)
         w.dequeue_job_and_maintain_ttl(10)
         self.assertIn('Frank', mock_logger_info.call_args[0][3])
@@ -1500,6 +1503,7 @@ class TestWorker(RQTestCase):
         """Check that log_job_description False causes job lifespan to not be logged on dequeue."""
         q = Queue(connection=self.connection)
         w = Worker([q], log_job_description=False, connection=self.connection)
+        w.register_birth()
         q.enqueue(say_hello, args=('Frank',), result_ttl=10)
         w.dequeue_job_and_maintain_ttl(10)
         self.assertNotIn('Frank', mock_logger_info.call_args[0][3])

@@ -1251,7 +1251,7 @@ class BaseWorker:
         connection.expire(self.executions_key, timeout)
         # hset() returns 1 when it creates the field, which means the worker's key had expired.
         # A pipelined heartbeat can't read the reply here; maintain_heartbeats() checks its own.
-        if pipeline is None and created == 1 and self.birth_date is not None:
+        if pipeline is None and created == 1:
             with self.connection.pipeline() as registration_pipeline:
                 self._register_again(timeout, registration_pipeline)
                 registration_pipeline.execute()
