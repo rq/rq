@@ -1803,7 +1803,7 @@ class Queue:
         """
         queue_keys = [queue.key for queue in queues]
         while True:
-            if len(queue_keys) == 1 and get_version(connection) >= (6, 2, 0):
+            if len(queue_keys) == 1:
                 result = cls.lmove(connection, queue_keys[0], timeout)
             else:
                 result = cls.lpop(queue_keys, timeout, connection=connection)

@@ -1006,7 +1006,7 @@ class TestJob(RQTestCase):
 
         job.enqueue_at_front_on_retry = True
         job.enqueue_at_front = False
-        job.ended_at = datetime.utcnow()
+        job.ended_at = now()
         self.assertTrue(job.should_enqueue_at_front())
 
         job.enqueue_at_front_on_retry = False
