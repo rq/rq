@@ -17,7 +17,7 @@ from rq.registry import (
 from rq.results import Result
 from rq.serializers import JSONSerializer
 from rq.worker import Worker
-from tests import RQTestCase, min_redis_version
+from tests import RQTestCase
 from tests.fixtures import echo, say_hello
 
 
@@ -372,7 +372,6 @@ class TestQueue(RQTestCase):
         self.assertEqual(job.origin, barq.name)
         self.assertEqual(job.args[0], 'for Bar', 'Bar should be dequeued second.')
 
-    @min_redis_version((6, 2, 0))
     def test_dequeue_any_reliable(self):
         """Dequeueing job from a single queue moves job to intermediate queue."""
         foo_queue = Queue('foo', connection=self.connection)
@@ -395,7 +394,19 @@ class TestQueue(RQTestCase):
         # After job is dequeued, the job ID is in the intermediate queue
         self.assertEqual(self.connection.lpos(foo_queue.intermediate_queue_key, job.id), 1)
 
-    @min_redis_version((6, 2, 0))
+    def test_dequeue_any_single_queue_uses_lpop_before_redis_62(self):
+        """A single queue falls back to LPOP when Redis is older than 6.2."""
+        queue = Queue('legacy-redis', connection=self.connection)
+        job = queue.enqueue(say_hello)
+
+        with patch('rq.queue.get_version', return_value=(6, 1, 0)):
+            dequeued_job, dequeued_queue = Queue.dequeue_any([queue], timeout=None, connection=self.connection)
+
+        self.assertEqual(dequeued_job.id, job.id)
+        self.assertEqual(dequeued_queue, queue)
+        self.assertEqual(queue.get_job_ids(), [])
+        self.assertEqual(queue.intermediate_queue.get_job_ids(), [])
+
     def test_intermediate_queue(self):
         """Job should be stuck in intermediate queue if execution fails after dequeued."""
         queue = Queue('foo', connection=self.connection)

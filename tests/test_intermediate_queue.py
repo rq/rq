@@ -10,11 +10,10 @@ from rq import Queue, Worker
 from rq.intermediate_queue import IntermediateQueue
 from rq.job import ZSTD_MAGIC, Job, JobStatus, zstd
 from rq.maintenance import clean_intermediate_queue
-from tests import RQTestCase, min_redis_version
+from tests import RQTestCase
 from tests.fixtures import say_hello
 
 
-@min_redis_version((6, 2, 0))
 class TestIntermediateQueue(RQTestCase):
     def setUp(self):
         super().setUp()

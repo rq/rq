@@ -8,7 +8,7 @@ import pytest
 from rq.defaults import DEFAULT_FAILURE_TTL
 from rq.exceptions import AbandonedJobError, InvalidJobOperation
 from rq.executions import Execution
-from rq.job import Dependency, Job, JobStatus, requeue_job
+from rq.job import Dependency, Job, JobStatus, Retry, requeue_job
 from rq.queue import Queue
 from rq.registry import (
     BaseRegistry,
@@ -80,6 +80,18 @@ class TestRegistry(RQTestCase):
         expected_time = (now() + timedelta(seconds=5)).replace(microsecond=0)
         self.assertGreaterEqual(time, expected_time - timedelta(seconds=2))
         self.assertLessEqual(time, expected_time + timedelta(seconds=2))
+
+    def test_get_expiration_time_without_ttl(self):
+        """registry.get_expiration_time() returns None for jobs that never expire"""
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(say_hello)
+
+        self.registry.add(job, -1)
+        self.assertIsNone(self.registry.get_expiration_time(job))
+
+        failed_job_registry = FailedJobRegistry(connection=self.connection)
+        failed_job_registry.add(job, ttl=-1)
+        self.assertIsNone(failed_job_registry.get_expiration_time(job))
 
     def test_add_and_remove(self):
         """Adding and removing job from BaseRegistry."""
@@ -904,6 +916,33 @@ class TestStartedJobRegistry(RQTestCase):
         self.assertNotIn(job, self.registry)
         job.refresh()
         self.assertEqual(job.get_status(), JobStatus.FINISHED)
+
+    def test_overlapping_cleanups_retry_job_once(self):
+        """A cleanup that starts while another is running does not retry the same job again."""
+        job = Job.create(
+            say_hello, connection=self.connection, origin=self.queue.name, status=JobStatus.STARTED, retry=Retry(max=1)
+        )
+        job.save()
+        self.connection.zadd(self.registry.key, {f'{job.id}:execution_id': 1})
+
+        original_fetch = Job.fetch
+        other_registry = StartedJobRegistry(connection=self.connection)
+        overlapped = []
+
+        # The second cleanup runs after the first has read the job as STARTED with a retry left.
+        def fetch_with_overlapping_cleanup(*args, **kwargs):
+            fetched_job = original_fetch(*args, **kwargs)
+            if not overlapped:
+                overlapped.append(True)
+                other_registry.cleanup()
+            return fetched_job
+
+        with mock.patch.object(Job, 'fetch', side_effect=fetch_with_overlapping_cleanup):
+            self.registry.cleanup()
+
+        self.assertEqual(self.queue.get_job_ids(), [job.id])
+        self.assertEqual(Job.fetch(job.id, connection=self.connection).retries_left, 0)
+        self.assertFalse(self.connection.exists(self.registry.cleanup_lock_key))
 
     def test_cleanup_continues_when_failure_callback_raises(self):
         """A raising failure callback must not stop the job from being moved to the

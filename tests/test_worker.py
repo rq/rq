@@ -30,7 +30,7 @@ from rq.suspension import resume, suspend
 from rq.utils import as_text, now
 from rq.version import VERSION
 from rq.worker import HerokuWorker, RandomWorker, RoundRobinWorker, WorkerStatus
-from tests import RQTestCase, find_empty_redis_database, min_redis_version, slow
+from tests import RQTestCase, find_empty_redis_database, slow
 from tests.fixtures import (
     CustomJob,
     access_self,
@@ -189,7 +189,6 @@ class TestWorker(RQTestCase):
         mock_client_setname.assert_called_once_with(w.name)
         self.assertEqual(w.ip_address, 'unknown')
 
-    @min_redis_version((6, 2, 0))
     def test_create_worker_reads_own_address_with_client_info(self):
         """Worker creation asks for its own connection instead of listing every client."""
         q = Queue('foo', connection=self.connection)
@@ -201,7 +200,7 @@ class TestWorker(RQTestCase):
         self.assertNotEqual(w.ip_address, 'unknown')
 
     def test_create_worker_falls_back_to_client_list(self):
-        """Worker creation lists clients when the server predates CLIENT INFO."""
+        """Worker creation lists clients when CLIENT INFO is unsupported or its reply cannot be parsed."""
         q = Queue('foo', connection=self.connection)
 
         with mock.patch.object(
@@ -216,6 +215,21 @@ class TestWorker(RQTestCase):
 
         mock_client_list.assert_called_once()
         self.assertNotEqual(w.ip_address, 'unknown')
+
+        # CLIENT INFO reply cannot be parsed (redis-py<6.3).
+        with mock.patch.object(self.connection, 'client_setname') as mock_client_setname:
+            with mock.patch.object(self.connection, 'client_info', side_effect=KeyError('qbuf-free')):
+                with mock.patch.object(
+                    self.connection,
+                    'client_list',
+                    side_effect=lambda *args, **kwargs: [
+                        {'addr': '10.0.0.5:51234', 'name': mock_client_setname.call_args[0][0]}
+                    ],
+                ) as mock_client_list:
+                    w = Worker([q], connection=self.connection)
+
+        mock_client_list.assert_called_once()
+        self.assertEqual(w.ip_address, '10.0.0.5:51234')
 
     def test_create_worker_with_client_list_missing_own_connection(self):
         """Worker creation falls back to unknown IP when CLIENT LIST does not include its own name."""
@@ -418,7 +432,6 @@ class TestWorker(RQTestCase):
         self.assertEqual(zstd_job.get_status(refresh=True), JobStatus.FINISHED)
         self.assertEqual(following_job.get_status(refresh=True), JobStatus.FINISHED)
 
-    @min_redis_version((6, 2, 0))
     def test_single_queue_zstd_job_recovered_by_compatible_worker(self):
         """A single-queue worker failing on Zstd preserves the job from intermediate for a compatible worker."""
         if zstd is None:
@@ -479,7 +492,6 @@ class TestWorker(RQTestCase):
         self.assertEqual(queue.get_job_ids(), [job.id])
         self.assertEqual(queue.intermediate_queue.get_job_ids(), [job.id, intermediate_job.id])
 
-    @min_redis_version((6, 2, 0))
     def test_single_queue_lmove_recovery_restores_unreadable_job(self):
         """LMOVE recovery restores the job and keeps its compressed payload intact."""
         queue = Queue('zstd-single-unsupported', connection=self.connection)
@@ -1271,7 +1283,6 @@ class TestWorker(RQTestCase):
         self.assertEqual(job.worker_name, worker.name)
         self.assertEqual(self.connection.ttl(job.key), -1)
 
-    @min_redis_version((6, 2, 0))
     def test_prepare_job_execution_removes_key_from_intermediate_queue(self):
         """Prepare job execution removes job from intermediate queue."""
         queue = Queue(connection=self.connection)
@@ -1284,7 +1295,6 @@ class TestWorker(RQTestCase):
         self.assertIsNone(self.connection.lpos(queue.intermediate_queue_key, job.id))
         self.assertEqual(queue.count, 0)
 
-    @min_redis_version((6, 2, 0))
     def test_work_removes_key_from_intermediate_queue(self):
         """Worker removes job from intermediate queue."""
         queue = Queue(connection=self.connection)
