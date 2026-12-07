@@ -11,12 +11,11 @@ from rq.results import Result
 from rq.serializers import JSONSerializer
 from rq.utils import now
 from rq.worker import Worker
-from tests import RQTestCase, min_redis_version
+from tests import RQTestCase
 
 from .fixtures import div_by_zero, say_hello
 
 
-@min_redis_version((5, 0, 0))
 class TestResult(RQTestCase):
     def test_all_uses_job_serializer_by_default(self):
         """Result.all() defaults to the serializer configured on the Job.

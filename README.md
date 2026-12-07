@@ -4,7 +4,7 @@ to have a low barrier to entry while scaling incredibly well for large applicati
 It can be integrated into your web stack easily, making it suitable for projects
 of any size—from simple applications to high-volume enterprise systems.
 
-RQ requires Redis >= 5 or Valkey >= 7.2.
+RQ requires Redis >= 6.2 or Valkey >= 7.2.
 
 [![Build status](https://github.com/rq/rq/workflows/Test/badge.svg)](https://github.com/rq/rq/actions?query=workflow%3A%22Test%22)
 [![PyPI](https://img.shields.io/pypi/pyversions/rq.svg)](https://pypi.python.org/pypi/rq)
