@@ -910,6 +910,7 @@ class TestWorker(RQTestCase):
     def test_max_idle_time(self):
         q = Queue(connection=self.connection)
         w = Worker([q])
+        w.register_birth()
         q.enqueue(say_hello, args=('Frank',))
         self.assertIsNotNone(w.dequeue_job_and_maintain_ttl(1))
 
@@ -1757,6 +1758,7 @@ class WorkerShutdownTestCase(TimeoutTestCase, RQTestCase):
         fooq = Queue('foo', connection=self.connection)
         self.assertEqual(fooq.count, 0)
         w = Worker(fooq)
+        w.register_birth()
         sentinel_file = '/tmp/.rq_sentinel_work_horse_death'
         if os.path.exists(sentinel_file):
             os.remove(sentinel_file)
@@ -1798,6 +1800,7 @@ class WorkerShutdownTestCase(TimeoutTestCase, RQTestCase):
         fooq = Queue('foo', connection=self.connection)
         self.assertEqual(fooq.count, 0)
         w = Worker([fooq], job_monitoring_interval=1)
+        w.register_birth()
 
         sentinel_file = '/tmp/.rq_sentinel_work_horse_death'
         if os.path.exists(sentinel_file):
