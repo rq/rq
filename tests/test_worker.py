@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import zlib
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from multiprocessing import Process
 from time import sleep
@@ -51,6 +52,31 @@ from tests.fixtures import (
     say_hello,
     say_pid,
 )
+
+_MISSING = object()
+
+
+@contextmanager
+def _simulated_signal_attr(name, value):
+    """Temporarily set (or remove) an attribute on the signal module.
+
+    Used to simulate platforms with or without Windows-only signals such as
+    SIGBREAK, so that the behaviour can be exercised on Linux and macOS.
+    """
+    had_attr = hasattr(signal, name)
+    original = getattr(signal, name, None)
+    try:
+        if value is _MISSING:
+            if had_attr:
+                delattr(signal, name)
+        else:
+            setattr(signal, name, value)
+        yield
+    finally:
+        if had_attr:
+            setattr(signal, name, original)
+        elif hasattr(signal, name):
+            delattr(signal, name)
 
 
 class CustomQueue(Queue):
@@ -1561,6 +1587,60 @@ class TestWorker(RQTestCase):
         worker._shutdown_requested_date = now() - timedelta(seconds=2)
         with mock.patch.object(worker, 'kill_horse') as mocked:
             self.assertRaises(SystemExit, worker.request_force_stop, 1, frame=None)
+
+    def test_install_signal_handlers_registers_sigbreak_when_available(self):
+        """On platforms with SIGBREAK (Windows), it is handled like SIGINT/SIGTERM.
+
+        A parent process can stop a child started with CREATE_NEW_PROCESS_GROUP by
+        sending CTRL_BREAK_EVENT, which Python exposes as SIGBREAK. Without a
+        handler installed the default action terminates the worker without a warm
+        shutdown.
+        """
+        queue = Queue(connection=self.connection)
+        worker = Worker([queue], connection=self.connection)
+        fake_sigbreak = -4242
+
+        with mock.patch('rq.worker.base.signal.signal') as mock_signal:
+            with _simulated_signal_attr('SIGBREAK', fake_sigbreak):
+                worker._install_signal_handlers()
+
+        signals_handled = {call.args[0]: call.args[1] for call in mock_signal.call_args_list}
+        self.assertEqual(signals_handled[signal.SIGINT], worker.request_stop)
+        self.assertEqual(signals_handled[signal.SIGTERM], worker.request_stop)
+        self.assertEqual(signals_handled[fake_sigbreak], worker.request_stop)
+
+    def test_install_signal_handlers_without_sigbreak(self):
+        """Nothing extra is installed when the platform has no SIGBREAK."""
+        queue = Queue(connection=self.connection)
+        worker = Worker([queue], connection=self.connection)
+
+        with mock.patch('rq.worker.base.signal.signal') as mock_signal:
+            with _simulated_signal_attr('SIGBREAK', _MISSING):
+                worker._install_signal_handlers()
+
+        installed = [call.args[0] for call in mock_signal.call_args_list]
+        self.assertEqual(sorted(installed), sorted([signal.SIGINT, signal.SIGTERM]))
+
+    def test_request_stop_arms_force_stop_on_sigbreak_when_available(self):
+        """After a warm shutdown is requested, SIGBREAK escalates to a cold shutdown."""
+        queue = Queue(connection=self.connection)
+        worker = Worker([queue], connection=self.connection)
+        fake_sigbreak = -4242
+
+        with mock.patch('rq.worker.base.signal.signal') as mock_signal:
+            with _simulated_signal_attr('SIGBREAK', fake_sigbreak):
+                with mock.patch.object(worker, 'handle_warm_shutdown_request'):
+                    with mock.patch.object(worker, '_shutdown'):
+                        worker.request_stop(signal.SIGINT, frame=None)
+
+        force_handlers = {
+            call.args[0]: call.args[1]
+            for call in mock_signal.call_args_list
+            if call.args[1] == worker.request_force_stop
+        }
+        self.assertEqual(force_handlers[signal.SIGINT], worker.request_force_stop)
+        self.assertEqual(force_handlers[signal.SIGTERM], worker.request_force_stop)
+        self.assertEqual(force_handlers[fake_sigbreak], worker.request_force_stop)
 
     def test_dequeue_round_robin(self):
         qs = [Queue(f'q{i}', connection=self.connection) for i in range(5)]

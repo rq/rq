@@ -1,5 +1,6 @@
 ### RQ 3.0.1 (Unreleased)
 
+* Workers on Windows now install a `SIGBREAK` handler alongside `SIGINT`/`SIGTERM`, so a parent that stops the worker with `CTRL_BREAK_EVENT` (the signal for child processes started with `CREATE_NEW_PROCESS_GROUP`) triggers a warm shutdown instead of terminating without `register_death()`. Thanks @mokashang!
 * Workers now fall back to `CLIENT LIST` when redis-py cannot parse a `CLIENT INFO` response. Thanks @anish-yen!
 * Execution heartbeats now restore expired execution records, and `Job.delete()` works even when execution records are missing or incomplete. Thanks @swarnakumar!
 * The worker's scheduler now honors the configured `job_class` and `queue_class`. Thanks @ericdelorefice!

@@ -552,6 +552,8 @@ class BaseWorker:
 
         signal.signal(signal.SIGINT, self.request_force_stop)
         signal.signal(signal.SIGTERM, self.request_force_stop)
+        if hasattr(signal, 'SIGBREAK'):
+            signal.signal(signal.SIGBREAK, self.request_force_stop)
 
         self.handle_warm_shutdown_request()
         self._shutdown()
@@ -601,9 +603,16 @@ class BaseWorker:
         raise SystemExit()
 
     def _install_signal_handlers(self):
-        """Installs signal handlers for handling SIGINT and SIGTERM gracefully."""
+        """Installs signal handlers for handling SIGINT and SIGTERM gracefully.
+
+        On Windows, also install a handler for SIGBREAK so that a parent
+        process can request a warm shutdown with CTRL_BREAK_EVENT (the Ctrl+C
+        equivalent for processes started with CREATE_NEW_PROCESS_GROUP).
+        """
         signal.signal(signal.SIGINT, self.request_stop)
         signal.signal(signal.SIGTERM, self.request_stop)
+        if hasattr(signal, 'SIGBREAK'):
+            signal.signal(signal.SIGBREAK, self.request_stop)
 
     def execute_job(self, job: Job, queue: Queue):
         """To be implemented by subclasses."""
