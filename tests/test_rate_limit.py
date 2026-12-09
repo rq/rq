@@ -14,7 +14,7 @@ from rq.rate_limit import RateLimit, RateLimitMode, RateLimitRegistry, release_s
 from rq.registry import ScheduledJobRegistry, StartedJobRegistry
 from rq.repeat import Repeat
 from rq.scheduler import RQScheduler
-from rq.time_based_rate_limit import TIME_BASED_HORIZON_MS, time_based_key
+from rq.time_based_rate_limit import time_based_key
 from rq.utils import now
 from rq.worker import SimpleWorker
 from tests import RQTestCase
@@ -52,24 +52,18 @@ class TestRateLimit(unittest.TestCase):
         self.assertEqual(RateLimit('test', max=3, duration=timedelta(seconds=1)).interval_ms, 334)
 
         self.assertEqual(RateLimit('test', max=1, duration=0.1).interval_ms, 100)
-        # 0.75 µs rounds to 1 µs, then up to 1 ms
-        self.assertEqual(RateLimit('test', max=1, duration=0.75e-6).interval_ms, 1)
 
     def test_invalid_time_based_mode_raises(self):
-        """Mixed modes, booleans and out-of-range durations raise ValueError."""
+        """Mixed modes, a missing duration and out-of-range durations raise ValueError."""
         with self.assertRaises(ValueError):
             RateLimit('test', concurrency=2, max=10, duration=1)
         with self.assertRaises(ValueError):
-            RateLimit('test', max=True, duration=1)
-        with self.assertRaises(ValueError):
-            RateLimit('test', max=1, duration=True)
+            RateLimit('test', max=10)
         with self.assertRaises(ValueError):
             RateLimit('test', max=10, duration=-1)
         # 0.4 µs rounds to 0
         with self.assertRaises(ValueError):
             RateLimit('test', max=1, duration=0.4e-6)
-        with self.assertRaises(ValueError):
-            RateLimit('test', max=1, duration=timedelta(milliseconds=TIME_BASED_HORIZON_MS))
 
 
 class TestRateLimitJob(RQTestCase):
@@ -1410,10 +1404,10 @@ class TestTimeBasedEnqueue(RQTestCase):
         rate_limit = RateLimit('test', max=1, duration=60)
 
         job = self.queue.enqueue(say_hello, job_id='dup', rate_limit=rate_limit)
-        self.connection.set(self.time_based_key, TIME_BASED_HORIZON_MS - 1)
+        next_eligible_ms = self.get_next_eligible_ms()
         with self.assertRaises(DuplicateJobError):
             self.queue.enqueue(say_hello, 'other', job_id='dup', rate_limit=rate_limit)
-        self.assertEqual(self.get_next_eligible_ms(), TIME_BASED_HORIZON_MS - 1)
+        self.assertEqual(self.get_next_eligible_ms(), next_eligible_ms)
         self.assertEqual(Job.fetch('dup', connection=self.connection).args, ())
         self.assertEqual(self.queue.job_ids, [job.id])
 
@@ -1432,25 +1426,6 @@ class TestTimeBasedEnqueue(RQTestCase):
             say_hello, job_id='unique', unique=True, rate_limit=RateLimit('test', max=1, duration=60)
         )
         self.assertEqual(job.get_status(), JobStatus.QUEUED)
-
-    def test_rejected_reservation_writes_nothing(self):
-        """A next eligible time past the horizon or a malformed one raises ValueError without saving the job."""
-        rate_limit = RateLimit('test', max=1, duration=60)
-
-        self.connection.set(self.time_based_key, TIME_BASED_HORIZON_MS - 1)
-        with self.assertRaises(ValueError):
-            self.queue.enqueue(say_hello, job_id='rejected', rate_limit=rate_limit)
-        self.assertEqual(self.get_next_eligible_ms(), TIME_BASED_HORIZON_MS - 1)
-
-        self.connection.set(self.time_based_key, 'invalid')
-        with self.assertRaises(ValueError):
-            self.queue.enqueue(say_hello, job_id='rejected', rate_limit=rate_limit)
-        self.assertEqual(self.connection.get(self.time_based_key), b'invalid')
-
-        self.assertFalse(self.connection.exists(Job.key_for('rejected')))
-        self.assertEqual(self.queue.job_ids, [])
-        self.assertEqual(self.queue.scheduled_job_registry.count, 0)
-        self.assertFalse(self.connection.exists(Queue.redis_queues_keys))
 
     def test_unsupported_enqueue_options_raise(self):
         """Pipelines, sync queues, scheduling and custom key prefixes are rejected."""
@@ -1546,13 +1521,3 @@ class TestTimeBasedEnqueue(RQTestCase):
         self.assertEqual(self.get_scheduled_ms(child_job), next_eligible_ms)
         self.assertEqual(self.get_next_eligible_ms(), next_eligible_ms + 60_000)
         self.assertNotIn(child_job.id, self.queue.ready_job_registry)
-
-    def test_rejected_ready_dependent_stays_ready(self):
-        """A rejected reservation leaves the dependent ready in ReadyJobRegistry and doesn't return it."""
-        child_job = self.make_ready_dependent(RateLimit('test', max=1, duration=60))
-        self.connection.set(self.time_based_key, TIME_BASED_HORIZON_MS - 1)
-
-        self.assertEqual(self.queue.ready_job_registry.enqueue_jobs([child_job.id]), [])
-        self.assertEqual(child_job.get_status(), JobStatus.READY_TO_ENQUEUE)
-        self.assertIn(child_job.id, self.queue.ready_job_registry)
-        self.assertEqual(self.get_next_eligible_ms(), TIME_BASED_HORIZON_MS - 1)

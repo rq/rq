@@ -603,7 +603,7 @@ class ReadyJobRegistry(BaseRegistry):
           - if the job no longer exists, belongs to another queue or its status is no longer
             READY_TO_ENQUEUE, remove the stale entry inside the watched transaction;
           - otherwise remove from the registry and enqueue atomically. A time-based rate-limited job is
-            reserved first and returned queued or scheduled; if the reservation is rejected
+            reserved first and returned queued or scheduled; if the reservation fails
             it stays in the registry and isn't returned.
         """
         if not job_ids:
@@ -641,7 +641,7 @@ class ReadyJobRegistry(BaseRegistry):
                         continue
 
                     if job.has_time_based_rate_limit:
-                        # A rejected reservation raises, leaving the job ready for cleanup.
+                        # A failed reservation raises, leaving the job ready for cleanup.
                         time_based_rate_limit.enqueue_ready_job(queue, job, pipe)
                     else:
                         pipe.multi()

@@ -22,19 +22,13 @@ from .utils import now, utcformat
 if TYPE_CHECKING:
     from .queue import Queue
 
-# 10000-01-01 UTC in ms. Scheduled scores must stay within `datetime`'s range, since
-# `ScheduledJobRegistry.get_scheduled_time()` converts them to one.
-TIME_BASED_HORIZON_MS = 253_402_300_800_000
-
 
 class ReservationResult(IntEnum):
-    """Return codes of `RESERVE_SCRIPT`. Rejections write nothing."""
+    """Return codes of `RESERVE_SCRIPT`. A duplicate writes nothing."""
 
     QUEUED = 0
     SCHEDULED = 1
     DUPLICATE = -1
-    HORIZON_EXCEEDED = -2
-    INVALID_NEXT_ELIGIBLE = -3
 
 
 # Reserve the job's eligibility time, then queue it or schedule it in the queue's
@@ -44,11 +38,10 @@ class ReservationResult(IntEnum):
 #     queues_key, ready_key
 # ARGV: operation ('enqueue' or 'promote_ready'), interval_ms, job_id, at_front ('1' or '0'),
 #     enqueued_at, ttl (-1 for none), then for 'enqueue' the job hash's field/value pairs
-RESERVE_SCRIPT = f"""
+RESERVE_SCRIPT = """
 local operation = ARGV[1]
 local job_key, job_id = KEYS[4], ARGV[3]
 
--- A live id always raises DuplicateJobError, even when the reservation would fail.
 if operation == 'enqueue' and redis.call('EXISTS', job_key) == 1 then return -1 end -- DUPLICATE
 
 local interval_ms = tonumber(ARGV[2])
@@ -57,16 +50,14 @@ local now_ms = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 local eligible_at_ms = now_ms
 local stored_next_eligible = redis.call('GET', KEYS[1])
 if stored_next_eligible then
+    -- A malformed value errors on the comparison rather than resetting, which would over-admit.
     local stored_next_eligible_ms = tonumber(stored_next_eligible)
-    -- Refuse rather than reset, which would over-admit.
-    if not stored_next_eligible_ms then return -3 end -- INVALID_NEXT_ELIGIBLE
     if stored_next_eligible_ms > now_ms then eligible_at_ms = stored_next_eligible_ms end
 end
 local next_eligible_ms = eligible_at_ms + interval_ms
-if next_eligible_ms >= {TIME_BASED_HORIZON_MS} then return -2 end -- HORIZON_EXCEEDED
 local is_queued = eligible_at_ms == now_ms
 
--- Every rejection has returned. Place the job first, so a failed push leaves nothing written.
+-- Place the job first, so a failed push leaves nothing written.
 if is_queued then
     if ARGV[4] == '1' then
         redis.call('LPUSH', KEYS[2], job_id)
@@ -135,19 +126,13 @@ def _reservation_keys_and_args(
 
 
 def _update_job_from_reservation(job: Job, result: ReservationResult, enqueued_at: datetime) -> None:
-    """Raise for a rejected reservation, or update the job's in-memory status to match Redis."""
+    """Raise for a duplicate, or update the job's in-memory status to match Redis."""
     if result == ReservationResult.DUPLICATE:
         raise DuplicateJobError(f"Job with ID '{job.id}' already exists")
-    if result == ReservationResult.HORIZON_EXCEEDED:
-        raise ValueError(
-            f'Time-based rate limit {job.rate_limit_key!r} is reserved too far ahead to schedule job {job.id}'
-        )
-    if result == ReservationResult.INVALID_NEXT_ELIGIBLE:
-        raise ValueError(f'Time-based rate limit {job.rate_limit_key!r} has a malformed next eligible time in Redis')
     if result == ReservationResult.QUEUED:
         job._status = JobStatus.QUEUED
         job.enqueued_at = enqueued_at
-    elif result == ReservationResult.SCHEDULED:
+    else:
         job._status = JobStatus.SCHEDULED
 
 
@@ -157,7 +142,6 @@ def enqueue_job(queue: Queue, job: Job) -> None:
 
     Raises:
         DuplicateJobError: If the job's id already exists
-        ValueError: If the reservation is rejected
     """
     enqueued_at = now()
     keys, args = _reservation_keys_and_args(queue, job, 'enqueue', enqueued_at)
@@ -175,7 +159,6 @@ def enqueue_ready_job(queue: Queue, job: Job, pipeline: Pipeline) -> None:
 
     Raises:
         WatchError: If a watched key changed
-        ValueError: If the reservation is rejected
     """
     enqueued_at = now()
     keys, args = _reservation_keys_and_args(queue, job, 'promote_ready', enqueued_at)

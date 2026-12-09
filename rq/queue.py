@@ -1331,11 +1331,10 @@ class Queue:
         otherwise scheduled in this queue's `ScheduledJobRegistry` for the scheduler to promote.
 
         Unlike `_prepare_for_queue()`, this sets status and `enqueued_at` only after the script
-        succeeds, so a rejected or scheduled job never looks queued.
+        succeeds, so a duplicate or scheduled job never looks queued.
 
         Raises:
             DuplicateJobError: If the job's id already exists
-            ValueError: If the reservation is rejected
         """
         job.redis_server_version = self.get_redis_server_version()
         if job.timeout is None:

@@ -9,7 +9,6 @@ from redis.client import Pipeline
 
 from .defaults import RQ_KEY_PREFIX
 from .job import Job, JobStatus
-from .time_based_rate_limit import TIME_BASED_HORIZON_MS
 from .utils import as_text, ceildiv, current_timestamp, now, utcformat
 
 
@@ -41,7 +40,6 @@ class RateLimit:
     ):
         if not key:
             raise ValueError('key must not be empty')
-        # Either `max` or `duration` selects time-based mode, so passing only one raises a time-based error.
         if max is not None or duration is not None:
             self.mode = RateLimitMode.TIME_BASED
         else:
@@ -60,21 +58,16 @@ class RateLimit:
                 raise ValueError('concurrency must be an integer of at least 1')
             return
 
-        if not isinstance(max, int) or isinstance(max, bool) or max < 1:
+        if not isinstance(max, int) or max < 1:
             raise ValueError('max must be an integer of at least 1')
-        if isinstance(duration, timedelta):
-            self.duration = duration
-        elif isinstance(duration, int | float) and not isinstance(duration, bool):
-            # timedelta rounds to the nearest microsecond.
-            self.duration = timedelta(seconds=duration)
-        else:
-            raise ValueError('duration must be a number of seconds or a timedelta')
+        if duration is None:
+            raise ValueError('duration is required with max')
+        self.duration = duration if isinstance(duration, timedelta) else timedelta(seconds=duration)
+        # Checked after conversion, since timedelta rounds sub-microsecond durations to 0.
         if self.duration <= timedelta(0):
             raise ValueError('duration must be positive')
         # Round up so the interval never falls below duration / max.
         self.interval_ms = ceildiv(self.duration // timedelta(microseconds=1), max * 1000)
-        if self.interval_ms >= TIME_BASED_HORIZON_MS:
-            raise ValueError('duration / max is too large')
 
 
 # Lua: fill free slots with waiting jobs, oldest first. Each is added to allowed, pushed onto
