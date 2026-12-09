@@ -2,7 +2,7 @@ import tempfile
 import time
 from datetime import timedelta
 
-from rq.defaults import UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
+from rq.defaults import DEFAULT_FAILURE_TTL, UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
 from rq.executions import prepare_execution
 from rq.job import Job, Retry
 from rq.queue import Queue
@@ -118,6 +118,18 @@ class TestResult(RQTestCase):
         ttl = self.connection.pttl(key)
         self.assertTrue(5000 < ttl <= 10000)
 
+        # ttl=None falls back to DEFAULT_FAILURE_TTL
+        Result.create_failure(job, ttl=None, exc_string='exception')
+        self.assertTrue(DEFAULT_FAILURE_TTL - 5 < self.connection.ttl(key) <= DEFAULT_FAILURE_TTL)
+
+        # ttl=-1 persists the stream
+        Result.create_failure(job, ttl=-1, exc_string='exception')
+        self.assertEqual(self.connection.ttl(key), -1)
+
+        # ttl=0 expires the stream immediately
+        Result.create_failure(job, ttl=0, exc_string='exception')
+        self.assertEqual(self.connection.exists(key), 0)
+
     def test_create_retried(self):
         """Ensure retried result preserves returned Retry object"""
         queue = Queue(connection=self.connection)
@@ -142,6 +154,19 @@ class TestResult(RQTestCase):
         self.assertIsInstance(result.return_value, Retry)
         self.assertEqual(result.return_value.max, retry.max)
         self.assertEqual(result.return_value.intervals, retry.intervals)
+
+        # ttl=None falls back to DEFAULT_FAILURE_TTL
+        Result.create_retried(
+            job,
+            ttl=None,
+            return_value=retry,
+            worker_name='a',
+            execution_id='exec-1',
+            execution_started_at=started,
+            execution_ended_at=ended,
+        )
+        ttl = self.connection.ttl(Result.get_key(job.id))
+        self.assertTrue(DEFAULT_FAILURE_TTL - 5 < ttl <= DEFAULT_FAILURE_TTL)
 
     def test_create_max_retries_exceeded(self):
         """Ensure max retries exceeded result preserves returned Retry object"""
@@ -168,6 +193,19 @@ class TestResult(RQTestCase):
         self.assertIsInstance(result.return_value, Retry)
         self.assertEqual(result.return_value.max, retry.max)
         self.assertEqual(result.return_value.intervals, retry.intervals)
+
+        # ttl=None falls back to DEFAULT_FAILURE_TTL
+        Result.create_max_retries_exceeded(
+            job,
+            ttl=None,
+            return_value=retry,
+            worker_name='a',
+            execution_id='exec-2',
+            execution_started_at=started,
+            execution_ended_at=ended,
+        )
+        ttl = self.connection.ttl(Result.get_key(job.id))
+        self.assertTrue(DEFAULT_FAILURE_TTL - 5 < ttl <= DEFAULT_FAILURE_TTL)
 
     def test_getting_results(self):
         """Check getting all execution results"""
@@ -268,6 +306,12 @@ class TestResult(RQTestCase):
         self.assertEqual(result.execution_id, execution.id)
         self.assertEqual(result.execution_ended_at, job.ended_at)
         self.assertIsNotNone(result.execution_started_at)
+
+        # Without failure_ttl, the job hash and result stream both expire after DEFAULT_FAILURE_TTL.
+        job_ttl = self.connection.ttl(job.key)
+        result_ttl = self.connection.ttl(Result.get_key(job.id))
+        self.assertTrue(DEFAULT_FAILURE_TTL - 5 < job_ttl <= DEFAULT_FAILURE_TTL)
+        self.assertTrue(DEFAULT_FAILURE_TTL - 5 < result_ttl <= DEFAULT_FAILURE_TTL)
 
     def test_job_return_value(self):
         """Test job.return_value"""
