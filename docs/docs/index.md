@@ -268,7 +268,7 @@ releases it and re-acquires one when due. Completion, failure, cancellation or
 deletion releases the slot and admits the next waiting job.
 
 ### Time-Based Rate Limits
-_New in version 4.0._
+_New in version 3.1._
 
 Pass `max` and `duration` to spread jobs sharing a key evenly over time. At most `max`
 jobs become eligible per `duration`, given in seconds or as a `timedelta`:
