@@ -66,16 +66,17 @@ class UnixSignalDeathPenalty(BaseDeathPenalty):
         """Sets up an alarm signal and a signal handler that raises
         an exception after the timeout amount (expressed in seconds).
         """
-        self._previous_handler = signal.signal(
-            signal.SIGALRM, self.handle_death_penalty
-        )
+        self._previous_handler = signal.signal(signal.SIGALRM, self.handle_death_penalty)
         signal.alarm(self._timeout)
 
     def cancel_death_penalty(self):
-        """Removes the death penalty alarm and restores the previous handler.
-        """
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, self._previous_handler)
+        """Removes the death penalty alarm and restores the previous handler."""
+        try:
+            signal.alarm(0)
+        finally:
+            # A SIGALRM that was already pending can still run our handler
+            # here and raise. Restore the previous handler either way.
+            signal.signal(signal.SIGALRM, self._previous_handler)
 
 
 class TimerDeathPenalty(BaseDeathPenalty):
