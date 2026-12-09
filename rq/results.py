@@ -8,7 +8,7 @@ from typing import Any
 
 from redis import Redis
 
-from .defaults import RQ_KEY_PREFIX, UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
+from .defaults import DEFAULT_FAILURE_TTL, RQ_KEY_PREFIX, UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
 from .job import Job
 from .serializers import resolve_serializer
 from .utils import decode_redis_hash, now
@@ -103,6 +103,9 @@ class Result:
         execution_started_at: datetime | None = None,
         execution_ended_at: datetime | None = None,
     ) -> Result:
+        # Match FailedJobRegistry.add() so the stream doesn't outlive the job hash.
+        if ttl is None:
+            ttl = DEFAULT_FAILURE_TTL
         result = cls(
             job_id=job.id,
             type=cls.Type.FAILED,
@@ -129,6 +132,8 @@ class Result:
         execution_ended_at: datetime,
         pipeline=None,
     ) -> Result:
+        if ttl is None:
+            ttl = DEFAULT_FAILURE_TTL
         return cls.create(
             job,
             cls.Type.RETRIED,
@@ -153,6 +158,8 @@ class Result:
         execution_ended_at: datetime,
         pipeline=None,
     ) -> Result:
+        if ttl is None:
+            ttl = DEFAULT_FAILURE_TTL
         return cls.create(
             job,
             cls.Type.MAX_RETRIES_EXCEEDED,
