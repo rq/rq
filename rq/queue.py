@@ -34,7 +34,7 @@ from .intermediate_queue import IntermediateQueue
 from .job import Job, JobStatus
 from .job_lifecycle import format_exc_info, record_job_failure
 from .logutils import blue, green
-from .rate_limit import RateLimit, RateLimitMode, RateLimitRegistry
+from .rate_limit import RateLimit, RateLimitRegistry
 from .repeat import Repeat
 from .scripts import save_unique_job, schedule_unique_job
 from .serializers import Serializer, resolve_serializer
@@ -676,14 +676,15 @@ class Queue:
                     # Also calling watch even if caller
                     # passed in a pipeline since Queue#create_job
                     # is called from within this method.
-                    pipe.watch(job.dependencies_key)
                     if job.has_time_based_rate_limit:
                         # Saving as deferred below would overwrite a live job; the reservation
                         # script rejects duplicates only for jobs it saves itself.
-                        pipe.watch(job.key)
+                        pipe.watch(job.dependencies_key, job.key)
                         if pipe.exists(job.key):
                             pipe.reset()
                             raise DuplicateJobError(f"Job with ID '{job.id}' already exists")
+                    else:
+                        pipe.watch(job.dependencies_key)
 
                     dependencies = job.fetch_dependencies(watch=True, pipeline=pipe)
 
@@ -1167,9 +1168,6 @@ class Queue:
             kwargs,
             webhooks,
         ) = Queue.parse_args(f, *args, **kwargs)
-        # A time-based rate limit's single next eligible time can't take an out-of-order future reservation.
-        if rate_limit and rate_limit.mode == RateLimitMode.TIME_BASED:
-            raise ValueError('enqueue_at and enqueue_in are not supported with time-based rate limits')
         job = self.create_job(
             f,
             status=JobStatus.SCHEDULED,
@@ -1195,7 +1193,14 @@ class Queue:
             job.enqueue_at_front = True
         return self.schedule_job(job, datetime, pipeline=pipeline, unique=unique)
 
-    def schedule_job(self, job: Job, datetime: datetime, pipeline: Pipeline | None = None, unique: bool = False) -> Job:
+    def schedule_job(
+        self,
+        job: Job,
+        datetime: datetime,
+        pipeline: Pipeline | None = None,
+        unique: bool = False,
+        skip_rate_limit: bool = False,
+    ) -> Job:
         """Puts job on ScheduledJobRegistry
 
         Args:
@@ -1204,16 +1209,23 @@ class Queue:
             pipeline (Optional[Pipeline], optional): The Redis pipeline to use. Defaults to None.
             unique (bool, optional): If True, raises DuplicateJobError if a job with the same ID exists.
                 Defaults to False.
+            skip_rate_limit (bool, optional): If True, accepts a job with a time-based rate limit, which
+                is then queued when due without a reservation. Retries and repeats use this.
+                Defaults to False.
 
         Returns:
             Job: The scheduled job
 
         Raises:
+            ValueError: If the job has a time-based rate limit and `skip_rate_limit` is False
             ValueError: If the job is rate limited and its class or this queue's class overrides
                 the default key prefix
         """
         from .registry import ScheduledJobRegistry
 
+        # A time-based rate limit's single next eligible time can't take an out-of-order future reservation.
+        if job.has_time_based_rate_limit and not skip_rate_limit:
+            raise ValueError('scheduling is not supported with time-based rate limits')
         self._check_rate_limit_namespace(job)
         registry = ScheduledJobRegistry(queue=self)
 

@@ -1757,7 +1757,7 @@ class Job:
         if retry_interval:
             scheduled_datetime = now() + timedelta(seconds=retry_interval)
             self.set_status(JobStatus.SCHEDULED)
-            queue.schedule_job(self, scheduled_datetime, pipeline=pipeline)
+            queue.schedule_job(self, scheduled_datetime, pipeline=pipeline, skip_rate_limit=True)
             self.log.info(
                 'Job %s: scheduled for retry at %s, %s remaining',
                 self.id,
@@ -1808,7 +1808,7 @@ class Job:
         if retry_interval:
             scheduled_datetime = now() + timedelta(seconds=retry_interval)
             self.set_status(JobStatus.SCHEDULED)
-            queue.schedule_job(self, scheduled_datetime, pipeline=pipeline)
+            queue.schedule_job(self, scheduled_datetime, pipeline=pipeline, skip_rate_limit=True)
             self.log.info(
                 'Job %s: scheduled for retry at %s, %s remaining', self.id, scheduled_datetime, self.retries_left
             )

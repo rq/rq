@@ -258,14 +258,14 @@ class RQScheduler:
 
             jobs = self.job_class.fetch_many(job_ids, connection=self.connection, serializer=self.serializer)
             normal_jobs = []
-            jobs_with_rate_limit = []
+            concurrency_limited_jobs = []
             missing_job_ids = []
 
             for job_id, job in zip(job_ids, jobs):
                 if job is None:
                     missing_job_ids.append(job_id)
                 elif job.has_concurrency_rate_limit:
-                    jobs_with_rate_limit.append(job)
+                    concurrency_limited_jobs.append(job)
                 else:
                     normal_jobs.append(job)
 
@@ -278,7 +278,7 @@ class RQScheduler:
                         registry.remove(job_id, pipeline=pipeline)
                     pipeline.execute()
 
-            for job in jobs_with_rate_limit:
+            for job in concurrency_limited_jobs:
                 with self.connection.pipeline() as pipeline:
                     registry.remove(job.id, pipeline=pipeline)
                     queue._enqueue_rate_limited_job(job, pipeline=pipeline, at_front=job.should_enqueue_at_front())
