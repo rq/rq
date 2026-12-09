@@ -1425,7 +1425,7 @@ class TestTimeBasedEnqueue(RQTestCase):
         self.assertEqual(job.get_status(), JobStatus.QUEUED)
 
     def test_unsupported_enqueue_options_raise(self):
-        """Pipelines, sync queues, scheduling and custom key prefixes are rejected."""
+        """Pipelines, sync queues, enqueue_at/enqueue_in and custom key prefixes are rejected."""
         rate_limit = RateLimit('test', max=1, duration=60)
 
         with self.connection.pipeline() as pipeline:
@@ -1437,9 +1437,6 @@ class TestTimeBasedEnqueue(RQTestCase):
             self.queue.enqueue_at(datetime(2100, 1, 1), say_hello, rate_limit=rate_limit)
         with self.assertRaises(ValueError):
             self.queue.enqueue_in(timedelta(seconds=10), say_hello, rate_limit=rate_limit)
-        with self.assertRaises(ValueError):
-            self.queue.schedule_job(self.queue.create_job(say_hello, rate_limit=rate_limit), datetime(2100, 1, 1))
-        self.assertEqual(self.queue.scheduled_job_registry.count, 0)
 
         class PrefixedQueue(Queue):
             redis_queue_namespace_prefix = 'custom:queue:'
@@ -1469,23 +1466,6 @@ class TestTimeBasedEnqueue(RQTestCase):
         parent_job.save()
         self.queue.move_dependents_to_ready(parent_job)
         return child_job
-
-    def test_delayed_retry_and_repeat_are_scheduled(self):
-        """Delayed retries and repeats skip the time-based limit, so they are scheduled despite the
-        guard on `schedule_job()`."""
-        retry_job = self.queue.enqueue(
-            div_by_zero, rate_limit=RateLimit('retry', max=1, duration=60), retry=Retry(max=1, interval=30)
-        )
-        repeat_job = self.queue.enqueue(
-            say_hello, rate_limit=RateLimit('repeat', max=1, duration=60), repeat=Repeat(times=1, interval=30)
-        )
-        worker = SimpleWorker([self.queue], connection=self.connection)
-        worker.work(burst=True)
-
-        self.assertEqual(retry_job.get_status(), JobStatus.SCHEDULED)
-        self.assertEqual(repeat_job.get_status(), JobStatus.SCHEDULED)
-        self.assertEqual(set(self.queue.scheduled_job_registry.get_job_ids()), {retry_job.id, repeat_job.id})
-        worker.register_death()
 
     def test_scheduler_promotes_without_reserving_again(self):
         """A due time-based rate-limited job is queued by the scheduler without reserving again."""

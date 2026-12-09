@@ -117,7 +117,7 @@ class Repeat:
             # the server's offset from time.altzone whenever time.daylight is
             # set, which is an hour off outside DST.
             scheduled_time = now() + timedelta(seconds=interval)
-            queue.schedule_job(job, scheduled_time, pipeline=pipe, skip_rate_limit=True)
+            queue.schedule_job(job, scheduled_time, pipeline=pipe)
 
         # Execute the pipeline if we created it
         if pipeline is None:
