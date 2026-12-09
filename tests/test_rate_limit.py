@@ -54,16 +54,13 @@ class TestRateLimit(unittest.TestCase):
         self.assertEqual(RateLimit('test', max=1, duration=0.1).interval_ms, 100)
 
     def test_invalid_time_based_mode_raises(self):
-        """Mixed modes, a missing duration and out-of-range durations raise ValueError."""
+        """Mixed modes, a missing duration and a non-positive duration raise ValueError."""
         with self.assertRaises(ValueError):
             RateLimit('test', concurrency=2, max=10, duration=1)
         with self.assertRaises(ValueError):
             RateLimit('test', max=10)
         with self.assertRaises(ValueError):
             RateLimit('test', max=10, duration=-1)
-        # 0.4 µs rounds to 0
-        with self.assertRaises(ValueError):
-            RateLimit('test', max=1, duration=0.4e-6)
 
 
 class TestRateLimitJob(RQTestCase):

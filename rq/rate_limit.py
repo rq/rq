@@ -63,7 +63,6 @@ class RateLimit:
         if duration is None:
             raise ValueError('duration is required with max')
         self.duration = duration if isinstance(duration, timedelta) else timedelta(seconds=duration)
-        # Checked after conversion, since timedelta rounds sub-microsecond durations to 0.
         if self.duration <= timedelta(0):
             raise ValueError('duration must be positive')
         # Round up so the interval never falls below duration / max.

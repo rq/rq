@@ -50,7 +50,7 @@ local now_ms = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 local eligible_at_ms = now_ms
 local stored_next_eligible = redis.call('GET', KEYS[1])
 if stored_next_eligible then
-    -- A malformed value errors on the comparison rather than resetting, which would over-admit.
+    -- A malformed value errors here, before any write, instead of over-admitting.
     local stored_next_eligible_ms = tonumber(stored_next_eligible)
     if stored_next_eligible_ms > now_ms then eligible_at_ms = stored_next_eligible_ms end
 end
