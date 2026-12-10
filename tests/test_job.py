@@ -435,6 +435,16 @@ class TestJob(RQTestCase):
         job2 = Job.fetch(job.id, connection=self.connection)
         self.assertEqual(job2.meta['foo'], 'bar')
 
+    def test_emptied_meta_is_persisted(self):
+        """save() clears meta that was emptied after an earlier save."""
+        job = Job.create(func=fixtures.say_hello, args=('Lionel',), connection=self.connection)
+        job.meta['foo'] = 'bar'
+        job.save()
+
+        del job.meta['foo']
+        job.save()
+        self.assertEqual(Job.fetch(job.id, connection=self.connection).meta, {})
+
     def test_get_meta(self):
         """Test get_meta() function"""
         job = Job.create(func=fixtures.say_hello, args=('Lionel',), connection=self.connection)
