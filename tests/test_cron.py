@@ -165,9 +165,7 @@ class TestCronScheduler(RQTestCase):
         self.assertIsInstance(job, CustomJob)
         self.assertEqual(list(job.args), ['Cron'])
 
-    def test_enqueue_jobs_keeps_queue_class_job_class(self):
-        """Without a job_class, cron jobs use the job class the queue class declares"""
-
+        # Without a job_class, the queue class keeps the job class it declares
         class QueueWithCustomJob(CustomQueue):
             job_class = CustomJob
 
