@@ -11,6 +11,7 @@ from redis.exceptions import WatchError
 
 from rq.serializers import resolve_serializer
 
+from . import time_based_rate_limit
 from .callbacks import execute_failure_callback
 from .connections import get_connection_kwargs
 from .defaults import DEFAULT_FAILURE_TTL, FORMAT_KEY_PREFIX, RQ_KEY_PREFIX
@@ -227,7 +228,7 @@ class BaseRegistry:
         job.started_at = None
         job.ended_at = None
         job._exc_info = ''  # TODO: this should be removed
-        if job.has_rate_limit:
+        if job.has_concurrency_rate_limit:
             # Requeued jobs must reacquire capacity.
             job.enqueue_at_front = at_front
             return queue._enqueue_rate_limited_job(job)
@@ -598,50 +599,57 @@ class ReadyJobRegistry(BaseRegistry):
         that job for now — a later cleanup pass revisits it. This guarantees no
         duplicate enqueues at the cost of occasionally conceding a contended job.
 
-        For each id:
-          - if the job no longer exists, drop the stale registry entry;
-          - if the job's status is no longer READY_TO_ENQUEUE under WATCH, remove the
-            stale entry inside the watched transaction;
-          - otherwise remove from the registry and enqueue atomically.
+        For each id, the job is read under WATCH:
+          - if the job no longer exists, belongs to another queue or its status is no longer
+            READY_TO_ENQUEUE, remove the stale entry inside the watched transaction;
+          - otherwise remove from the registry and enqueue atomically. A time-based rate-limited job is
+            reserved first and returned queued or scheduled.
         """
         if not job_ids:
             return []
 
         queue = Queue(name=self.name, connection=self.connection, job_class=self.job_class, serializer=self.serializer)
-        fetched = self.job_class.fetch_many(job_ids, connection=self.connection, serializer=self.serializer)
 
         enqueued: list[Job] = []
-        for job_id, job in zip(job_ids, fetched):
-            if job is None:
-                self.connection.zrem(self.key, job_id)
-                continue
-            if job.get_status(refresh=False) != JobStatus.READY_TO_ENQUEUE:
-                self.connection.zrem(self.key, job_id)
-                continue
+        for job_id in job_ids:
+            job_key = self.job_class.key_for(job_id)
             try:
                 with self.connection.pipeline() as pipe:
-                    pipe.watch(self.key, job.key)
+                    pipe.watch(self.key, job_key)
 
                     # Claim check: this registry must still own the job id.
-                    if pipe.zscore(self.key, job.id) is None:
+                    if pipe.zscore(self.key, job_id) is None:
                         pipe.unwatch()
                         continue
 
-                    status = cast('bytes | str | None', pipe.hget(job.key, 'status'))
-                    if not status or JobStatus(as_text(status)) != JobStatus.READY_TO_ENQUEUE:
+                    # Route, reserve and return from the watched hash, so a job replaced
+                    # since the caller listed it can't be promoted with stale settings.
+                    job_data = pipe.hgetall(job_key)
+                    job = None
+                    if job_data:
+                        job = self.job_class(job_id, connection=self.connection, serializer=self.serializer)
+                        job.restore(job_data)
+                    if (
+                        job is None
+                        or job.origin != self.name
+                        or job.get_status(refresh=False) != JobStatus.READY_TO_ENQUEUE
+                    ):
                         pipe.multi()
-                        self.remove(job, pipeline=pipe)
+                        self.remove(job_id, pipeline=pipe)
                         pipe.execute()
                         continue
 
-                    pipe.multi()
-                    self.remove(job, pipeline=pipe)
-                    if job.has_rate_limit:
-                        # Rate-limited dependents wait for a slot instead of going straight onto the queue.
-                        queue._enqueue_rate_limited_job(job, pipeline=pipe)
+                    if job.has_time_based_rate_limit:
+                        time_based_rate_limit.enqueue_ready_job(queue, job, pipe)
                     else:
-                        queue._enqueue_job(job, pipeline=pipe, at_front=job.should_enqueue_at_front())
-                    pipe.execute()
+                        pipe.multi()
+                        self.remove(job, pipeline=pipe)
+                        if job.has_concurrency_rate_limit:
+                            # Rate-limited dependents wait for a slot instead of going straight onto the queue.
+                            queue._enqueue_rate_limited_job(job, pipeline=pipe)
+                        else:
+                            queue._enqueue_job(job, pipeline=pipe, at_front=job.should_enqueue_at_front())
+                        pipe.execute()
             except WatchError:
                 logger.info('Ready job %s changed while enqueueing; skipping for now', job_id)
                 continue

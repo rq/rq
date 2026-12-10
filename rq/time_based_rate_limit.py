@@ -1,0 +1,168 @@
+"""Time-based rate limits: jobs sharing a key become eligible at most once per interval.
+
+Each rate limit key has one Redis string, `rq:time-based-rl:{key}`: the key's next eligible time in
+integer milliseconds, expiring at that time. A reservation takes the later of Redis TIME and
+the next eligible time, then advances it by one interval (GCRA with zero tolerance).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from enum import IntEnum
+from typing import TYPE_CHECKING, Literal
+
+from redis.client import Pipeline
+
+from .defaults import RQ_KEY_PREFIX
+from .exceptions import DuplicateJobError
+from .job import Job, JobStatus
+from .scripts import _build_hset_args
+from .utils import now, utcformat
+
+if TYPE_CHECKING:
+    from .queue import Queue
+
+
+class ReservationResult(IntEnum):
+    """Return codes of `RESERVE_SCRIPT`. A duplicate writes nothing."""
+
+    QUEUED = 0
+    SCHEDULED = 1
+    DUPLICATE = -1
+
+
+# Reserve the job's eligibility time, then queue it or schedule it in the queue's
+# ScheduledJobRegistry. 'enqueue' saves a new job; 'promote_ready' moves a saved dependent
+# out of the ReadyJobRegistry.
+# KEYS: time_based_key, queue_key, scheduled_key, job_key, dependents_key, dependencies_key,
+#     queues_key, ready_key
+# ARGV: operation ('enqueue' or 'promote_ready'), interval_ms, job_id, at_front ('1' or '0'),
+#     enqueued_at, ttl (-1 for none), then for 'enqueue' the job hash's field/value pairs
+RESERVE_SCRIPT = """
+local operation = ARGV[1]
+local job_key, job_id = KEYS[4], ARGV[3]
+
+if operation == 'enqueue' and redis.call('EXISTS', job_key) == 1 then return -1 end -- DUPLICATE
+
+local interval_ms = tonumber(ARGV[2])
+local time = redis.call('TIME')
+local now_ms = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+local eligible_at_ms = now_ms
+local stored_next_eligible = redis.call('GET', KEYS[1])
+if stored_next_eligible then
+    -- A malformed value errors here, before any write, instead of over-admitting.
+    local stored_next_eligible_ms = tonumber(stored_next_eligible)
+    if stored_next_eligible_ms > now_ms then eligible_at_ms = stored_next_eligible_ms end
+end
+local next_eligible_ms = eligible_at_ms + interval_ms
+local is_queued = eligible_at_ms == now_ms
+
+-- Place the job first, so a failed push leaves nothing written.
+if is_queued then
+    if ARGV[4] == '1' then
+        redis.call('LPUSH', KEYS[2], job_id)
+    else
+        redis.call('RPUSH', KEYS[2], job_id)
+    end
+else
+    redis.call('ZADD', KEYS[3], eligible_at_ms / 1000, job_id)
+end
+
+-- The status is written after the full hash, which carries the job's in-memory status.
+if operation == 'enqueue' then redis.call('HSET', job_key, unpack(ARGV, 7)) end
+if is_queued then
+    redis.call('HSET', job_key, 'status', 'queued', 'enqueued_at', ARGV[5])
+else
+    redis.call('HSET', job_key, 'status', 'scheduled')
+end
+local ttl = tonumber(ARGV[6])
+if ttl > 0 then
+    for i = 4, 6 do redis.call('EXPIRE', KEYS[i], ttl) end
+end
+
+if operation == 'enqueue' then
+    redis.call('SADD', KEYS[7], KEYS[2])
+else
+    redis.call('ZREM', KEYS[8], job_id)
+end
+
+-- string.format keeps the time an integer string; tostring would use %.14g.
+local next_eligible = string.format('%d', next_eligible_ms)
+redis.call('SET', KEYS[1], next_eligible, 'PXAT', next_eligible)
+if is_queued then return 0 end -- QUEUED
+return 1 -- SCHEDULED
+"""
+
+
+def time_based_key(key: str) -> str:
+    """The Redis key holding a time-based rate limit's next eligible time."""
+    return f'{RQ_KEY_PREFIX}:time-based-rl:{key}'
+
+
+def _reservation_keys_and_args(
+    queue: Queue, job: Job, operation: Literal['enqueue', 'promote_ready'], enqueued_at: datetime
+) -> tuple[list, list]:
+    """KEYS and ARGV of `RESERVE_SCRIPT`, without the job hash's field/value pairs."""
+    assert job.rate_limit_key and job.rate_limit_interval_ms
+    keys = [
+        time_based_key(job.rate_limit_key),
+        queue.key,
+        queue.scheduled_job_registry.key,
+        job.key,
+        job.dependents_key,
+        job.dependencies_key,
+        queue.redis_queues_keys,
+        queue.ready_job_registry.key,
+    ]
+    args = [
+        operation,
+        job.rate_limit_interval_ms,
+        job.id,
+        '1' if job.should_enqueue_at_front() else '0',
+        utcformat(enqueued_at),
+        job.ttl if job.ttl is not None else -1,
+    ]
+    return keys, args
+
+
+def _update_job_from_reservation(job: Job, result: ReservationResult, enqueued_at: datetime) -> None:
+    """Raise for a duplicate, or update the job's in-memory status to match Redis."""
+    if result == ReservationResult.DUPLICATE:
+        raise DuplicateJobError(f"Job with ID '{job.id}' already exists")
+    if result == ReservationResult.QUEUED:
+        job._status = JobStatus.QUEUED
+        job.enqueued_at = enqueued_at
+    else:
+        job._status = JobStatus.SCHEDULED
+
+
+def enqueue_job(queue: Queue, job: Job) -> None:
+    """Reserve a new job's eligibility time and save it on `queue`'s connection, queued if
+    eligible now or scheduled in `queue`'s `ScheduledJobRegistry` otherwise, in one script.
+
+    Raises:
+        DuplicateJobError: If the job's id already exists
+    """
+    enqueued_at = now()
+    keys, args = _reservation_keys_and_args(queue, job, 'enqueue', enqueued_at)
+    script = queue.connection.register_script(RESERVE_SCRIPT)
+    result = script(keys=keys, args=[*args, *_build_hset_args(job)])
+    _update_job_from_reservation(job, ReservationResult(result), enqueued_at)
+
+
+def enqueue_ready_job(queue: Queue, job: Job, pipeline: Pipeline) -> None:
+    """Reserve a ready dependent's eligibility time and move it from `queue`'s
+    `ReadyJobRegistry` to the queue or its `ScheduledJobRegistry`.
+
+    `pipeline` must be watching the ready entry and job hash, which guards the job's status;
+    this runs its transaction.
+
+    Raises:
+        WatchError: If a watched key changed
+    """
+    enqueued_at = now()
+    keys, args = _reservation_keys_and_args(queue, job, 'promote_ready', enqueued_at)
+    script = queue.connection.register_script(RESERVE_SCRIPT)
+    pipeline.multi()
+    script(keys=keys, args=args, client=pipeline)
+    _update_job_from_reservation(job, ReservationResult(pipeline.execute()[-1]), enqueued_at)

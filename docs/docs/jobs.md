@@ -34,7 +34,7 @@ The status of a job can be one of the following:
 * `deferred`: The job is not ready for execution because its dependencies have not finished successfully yet.
 * `rate_limited`: The job is waiting for capacity under a concurrency rate limit. It exists in Redis but is not placed on a queue or included in queue counts until capacity becomes available.
 * `ready_to_enqueue`: An internal, transient status for a job whose dependencies have completed and that is about to be enqueued. Jobs pass through it briefly during dependency resolution and crash recovery; it is not user-actionable.
-* `scheduled`: Jobs created to run at a future date or jobs that are retried after a retry interval.
+* `scheduled`: Jobs set to run at a future date, could be retried or rate limited.
 * `stopped`: The job was stopped because the worker was stopped.
 * `canceled`: The job has been manually canceled and will not be executed, even if it is part of a dependency chain.
 

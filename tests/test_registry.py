@@ -416,7 +416,7 @@ class TestReadyJobRegistry(RQTestCase):
         self.assertEqual(queue.get_job_ids(), [front_job.id, sentinel.id, back_job.id])
 
     def test_enqueue_jobs_drops_stale_entries(self):
-        """Stale entries — wrong status or missing job — are removed without enqueuing."""
+        """Stale entries — wrong status, missing job or another queue's job — are removed without enqueuing."""
         queue = Queue(connection=self.connection)
 
         # Wrong status: registry says ready, but job's status was changed
@@ -430,13 +430,21 @@ class TestReadyJobRegistry(RQTestCase):
         missing_job.delete()
         self.connection.zadd(self.registry.key, {missing_job.id: current_timestamp()})
 
-        self.assertEqual(self.connection.zcard(self.registry.key), 2)
+        # Another queue's job: a reused id now belongs to a ready job of a different queue
+        other_queue = Queue('other', connection=self.connection)
+        other_queue_job = other_queue.enqueue(say_hello)
+        other_queue.remove(other_queue_job)
+        other_queue_job.set_status(JobStatus.READY_TO_ENQUEUE)
+        self.registry.add(other_queue_job)
 
-        enqueued_jobs = self.registry.enqueue_jobs([stale_status_job.id, missing_job.id])
+        self.assertEqual(self.connection.zcard(self.registry.key), 3)
+
+        enqueued_jobs = self.registry.enqueue_jobs([stale_status_job.id, missing_job.id, other_queue_job.id])
 
         self.assertEqual(enqueued_jobs, [])
         self.assertEqual(self.connection.zcard(self.registry.key), 0)
         self.assertEqual(queue.get_job_ids(), [])
+        self.assertEqual(other_queue.get_job_ids(), [])
 
     def test_enqueue_jobs_isolates_failures(self):
         """A failure on one job leaves it in the registry; other jobs still enqueue."""
@@ -501,29 +509,6 @@ class TestReadyJobRegistry(RQTestCase):
         self.assertEqual(queue.get_job_ids().count(job.id), 0)
         # EXEC aborted, so the watched zrem didn't fire — entry remains for next cleanup
         self.assertIn(job.id, self.registry.get_job_ids(cleanup=False))
-
-    def test_enqueue_jobs_drops_stale_status_under_watch(self):
-        """If the watched re-read finds non-READY status, the entry is dropped inside MULTI."""
-        from redis.client import Pipeline
-
-        queue = Queue(connection=self.connection)
-        job = Job.create(say_hello, connection=self.connection, origin=queue.name, status=JobStatus.READY_TO_ENQUEUE)
-        job.save()
-        self.registry.add(job)
-
-        original_hget = Pipeline.hget
-
-        def fake_hget(self_pipe, name, key):
-            if name == job.key and key == 'status':
-                return b'canceled'
-            return original_hget(self_pipe, name, key)
-
-        with mock.patch('redis.client.Pipeline.hget', fake_hget):
-            enqueued_jobs = self.registry.enqueue_jobs([job.id])
-
-        self.assertEqual(enqueued_jobs, [])
-        self.assertEqual(self.connection.zcard(self.registry.key), 0)
-        self.assertNotIn(job.id, queue.get_job_ids())
 
     def test_register_jobs_moves_deferred_jobs_to_ready(self):
         """register_jobs() appends deferred-remove + status-set + ready-add to the caller's pipeline."""

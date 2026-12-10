@@ -25,10 +25,11 @@ if TYPE_CHECKING:
 
     from .job import Retry
 
+from . import time_based_rate_limit
 from .callbacks import Callback, execute_failure_callback, execute_success_callback
 from .defaults import DEFAULT_RESULT_TTL, RQ_KEY_PREFIX
 from .dependency import Dependency
-from .exceptions import DequeueTimeout, NoSuchJobError
+from .exceptions import DequeueTimeout, DuplicateJobError, NoSuchJobError
 from .intermediate_queue import IntermediateQueue
 from .job import Job, JobStatus
 from .job_lifecycle import format_exc_info, record_job_failure
@@ -647,6 +648,7 @@ class Queue:
         if rate_limit:
             job.rate_limit_key = rate_limit.key
             job.rate_limit_concurrency = rate_limit.concurrency
+            job.rate_limit_interval_ms = rate_limit.interval_ms
 
         return job
 
@@ -674,7 +676,15 @@ class Queue:
                     # Also calling watch even if caller
                     # passed in a pipeline since Queue#create_job
                     # is called from within this method.
-                    pipe.watch(job.dependencies_key)
+                    if job.has_time_based_rate_limit:
+                        # Saving as deferred below would overwrite a live job; the reservation
+                        # script rejects duplicates only for jobs it saves itself.
+                        pipe.watch(job.dependencies_key, job.key)
+                        if pipe.exists(job.key):
+                            pipe.reset()
+                            raise DuplicateJobError(f"Job with ID '{job.id}' already exists")
+                    else:
+                        pipe.watch(job.dependencies_key)
 
                     dependencies = job.fetch_dependencies(watch=True, pipeline=pipe)
 
@@ -1158,6 +1168,9 @@ class Queue:
             kwargs,
             webhooks,
         ) = Queue.parse_args(f, *args, **kwargs)
+        # A time-based rate limit's single next eligible time can't take an out-of-order future reservation.
+        if rate_limit and rate_limit.interval_ms:
+            raise ValueError('enqueue_at and enqueue_in are not supported with time-based rate limits')
         job = self.create_job(
             f,
             status=JobStatus.SCHEDULED,
@@ -1256,13 +1269,14 @@ class Queue:
             ValueError: If the job is rate limited and its class or this queue's class overrides
                 the default key prefix
             ValueError: If the job is rate limited and a pipeline is given
+            DuplicateJobError: If the job has a time-based rate limit and its id already exists
         """
         self._check_rate_limit_namespace(job)
         if unique and not job._id:
             raise ValueError('unique=True requires an explicit job_id')
         if unique and job._dependency_ids:
             raise ValueError('unique=True is not supported with job dependencies')
-        if unique and job.has_rate_limit:
+        if unique and job.has_concurrency_rate_limit:
             raise ValueError('unique=True is not supported with rate-limited jobs')
         if job.has_rate_limit and not self._is_async:
             raise ValueError('rate_limit is not supported on synchronous queues (is_async=False)')
@@ -1270,20 +1284,27 @@ class Queue:
         # job on that pipeline would overwrite the promoted status.
         if job.has_rate_limit and pipeline is not None:
             raise ValueError('rate-limited jobs cannot be enqueued with a pipeline')
+        # Persisted with a deferred job so its later reservation pushes it to the front.
+        if at_front and job.has_time_based_rate_limit:
+            job.enqueue_at_front = True
 
         job.origin = self.name
         job = self.setup_dependencies(job, pipeline=pipeline)
+        is_deferred = job.get_status(refresh=False) == JobStatus.DEFERRED
+        # The time-based rate limit script registers the queue itself.
+        if job.has_time_based_rate_limit and not is_deferred:
+            return self._enqueue_time_based_job(job)
         # Add Queue key set
         pipe = pipeline if pipeline is not None else self.connection.pipeline()
         pipe.sadd(self.redis_queues_keys, self.key)
         if pipeline is None:
             pipe.execute()
         # If we do not depend on an unfinished job, enqueue the job.
-        if job.get_status(refresh=False) != JobStatus.DEFERRED:
-            if job.has_rate_limit:
-                return self._enqueue_rate_limited_job(job, pipeline=pipeline, at_front=at_front)
-            return self._enqueue_job(job, pipeline=pipeline, at_front=at_front, unique=unique)
-        return job
+        if is_deferred:
+            return job
+        if job.has_concurrency_rate_limit:
+            return self._enqueue_rate_limited_job(job, pipeline=pipeline, at_front=at_front)
+        return self._enqueue_job(job, pipeline=pipeline, at_front=at_front, unique=unique)
 
     def _check_rate_limit_namespace(self, job: Job) -> None:
         """Rejects a rate-limited job whose class or this queue's class overrides the default
@@ -1293,6 +1314,23 @@ class Queue:
             or self.redis_queue_namespace_prefix != Queue.redis_queue_namespace_prefix
         ):
             raise ValueError('rate_limit is not supported with custom job or queue key prefixes')
+
+    def _enqueue_time_based_job(self, job: Job) -> Job:
+        """Reserve the job's eligibility time and save it in one script: queued if eligible now,
+        otherwise scheduled in this queue's `ScheduledJobRegistry` for the scheduler to promote.
+
+        Unlike `_prepare_for_queue()`, this sets status and `enqueued_at` only after the script
+        succeeds, so a duplicate or scheduled job never looks queued.
+
+        Raises:
+            DuplicateJobError: If the job's id already exists
+        """
+        job.redis_server_version = self.get_redis_server_version()
+        if job.timeout is None:
+            job.timeout = self._default_timeout
+
+        time_based_rate_limit.enqueue_job(self, job)
+        return job
 
     def _enqueue_rate_limited_job(self, job: Job, pipeline: Pipeline | None = None, at_front: bool = False) -> Job:
         """Enqueue a job through the rate limit registry.

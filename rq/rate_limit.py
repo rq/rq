@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
+from enum import IntEnum
 from functools import cached_property
 
 from redis import Redis
@@ -8,25 +9,64 @@ from redis.client import Pipeline
 
 from .defaults import RQ_KEY_PREFIX
 from .job import Job, JobStatus
-from .utils import as_text, current_timestamp, now, utcformat
+from .utils import as_text, ceildiv, current_timestamp, now, utcformat
+
+
+class RateLimitMode(IntEnum):
+    CONCURRENCY = 1
+    TIME_BASED = 2
 
 
 class RateLimit:
-    """Defines a concurrency-based rate limit for jobs.
+    """Defines a rate limit for jobs: either a concurrency limit, or a time-based limit
+    of `max` jobs per `duration`.
 
     Args:
         key: A string key that groups jobs together for rate limiting.
         concurrency: Maximum number of jobs with this key that can be
             queued or executing at the same time.
+        max: Number of jobs made eligible per `duration`, spaced evenly.
+        duration: Seconds or a `timedelta`. The interval, `duration / max`, is rounded up to
+            a whole millisecond.
     """
 
-    def __init__(self, key: str, concurrency: int):
+    def __init__(
+        self,
+        key: str,
+        concurrency: int | None = None,
+        *,
+        max: int | None = None,
+        duration: float | timedelta | None = None,
+    ):
         if not key:
             raise ValueError('key must not be empty')
-        if not isinstance(concurrency, int) or concurrency < 1:
-            raise ValueError('concurrency must be an integer of at least 1')
+        if max is not None or duration is not None:
+            self.mode = RateLimitMode.TIME_BASED
+        else:
+            self.mode = RateLimitMode.CONCURRENCY
+        if concurrency is not None and self.mode == RateLimitMode.TIME_BASED:
+            raise ValueError('pass either concurrency, or max and duration, not both')
+
         self.key = key
         self.concurrency = concurrency
+        self.max = max
+        self.duration: timedelta | None = None
+        self.interval_ms: int | None = None
+
+        if self.mode == RateLimitMode.CONCURRENCY:
+            if not isinstance(concurrency, int) or concurrency < 1:
+                raise ValueError('concurrency must be an integer of at least 1')
+            return
+
+        if not isinstance(max, int) or max < 1:
+            raise ValueError('max must be an integer of at least 1')
+        if duration is None:
+            raise ValueError('duration is required with max')
+        self.duration = duration if isinstance(duration, timedelta) else timedelta(seconds=duration)
+        if self.duration <= timedelta(0):
+            raise ValueError('duration must be positive')
+        # Round up so the interval never falls below duration / max.
+        self.interval_ms = ceildiv(self.duration // timedelta(microseconds=1), max * 1000)
 
 
 # Lua: fill free slots with waiting jobs, oldest first. Each is added to allowed, pushed onto
@@ -349,6 +389,6 @@ def release_slot(job: Job) -> list[str]:
 
     Returns the promoted job ids.
     """
-    if not job.has_rate_limit or job.get_status(refresh=False) in (JobStatus.QUEUED, JobStatus.STARTED):
+    if not job.has_concurrency_rate_limit or job.get_status(refresh=False) in (JobStatus.QUEUED, JobStatus.STARTED):
         return []
     return RateLimitRegistry.from_job(job).release_and_enqueue(job.id)

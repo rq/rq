@@ -6,8 +6,9 @@ ENV LC_ALL=C.UTF-8
 
 RUN apt-get update && \
     apt-get upgrade -y && \
-    apt-get install -y \
+    apt-get install -y --no-install-recommends \
     build-essential \
+    ca-certificates \
     redis-server \
     stunnel4 \
     python3-dev \

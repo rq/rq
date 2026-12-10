@@ -111,7 +111,7 @@ class Dependency:
         if not dependent_jobs:
             raise ValueError('jobs: cannot be empty.')
         for job in dependent_jobs:
-            if not isinstance(job, (Job, str)):
+            if not isinstance(job, Job | str):
                 raise ValueError(
                     f'jobs: must contain objects of type Job and/or strings representing Job ids, not {type(job)}'
                 )
@@ -242,6 +242,7 @@ class Job:
 
         self.rate_limit_key: str | None = None
         self.rate_limit_concurrency: int | None = None
+        self.rate_limit_interval_ms: int | None = None
 
         self._cached_result: Result | None = None
         self.log = logger
@@ -592,8 +593,16 @@ class Job:
         return self._stopped_callback_timeout
 
     @property
-    def has_rate_limit(self) -> bool:
+    def has_concurrency_rate_limit(self) -> bool:
         return bool(self.rate_limit_key and self.rate_limit_concurrency)
+
+    @property
+    def has_time_based_rate_limit(self) -> bool:
+        return bool(self.rate_limit_key and self.rate_limit_interval_ms)
+
+    @property
+    def has_rate_limit(self) -> bool:
+        return self.has_concurrency_rate_limit or self.has_time_based_rate_limit
 
     def should_enqueue_at_front(self) -> bool:
         """returns true when the argument enqueue_at_front_on_retry is true and the job has been executed at least once
@@ -1066,6 +1075,7 @@ class Job:
 
         self.rate_limit_key = as_text(obj['rate_limit_key']) if obj.get('rate_limit_key') else None
         self.rate_limit_concurrency = int(obj['rate_limit_concurrency']) if obj.get('rate_limit_concurrency') else None
+        self.rate_limit_interval_ms = int(obj['rate_limit_interval_ms']) if obj.get('rate_limit_interval_ms') else None
 
         raw_exc_info = obj.get('exc_info')
         if raw_exc_info:
@@ -1138,6 +1148,8 @@ class Job:
             obj['rate_limit_key'] = self.rate_limit_key
         if self.rate_limit_concurrency:
             obj['rate_limit_concurrency'] = self.rate_limit_concurrency
+        if self.rate_limit_interval_ms:
+            obj['rate_limit_interval_ms'] = self.rate_limit_interval_ms
 
         if self._result is not None and include_result:
             try:
@@ -1251,7 +1263,7 @@ class Job:
         """
         if self.is_canceled:
             raise InvalidJobOperation(f'Cannot cancel already canceled job: {self.id}')
-        if pipeline is not None and self.has_rate_limit:
+        if pipeline is not None and self.has_concurrency_rate_limit:
             # Promotion only runs after the caller's EXEC, which happens after cancel()
             # returns — the slot would sit freed with nobody promoted until the next
             # release or cleanup. Forbid the combination instead.
@@ -1323,7 +1335,7 @@ class Job:
         if pipeline is None and enqueue_dependents:
             q.enqueue_ready_jobs_by_queue(dependent_job_ids_by_queue)
 
-        if self.has_rate_limit:
+        if self.has_concurrency_rate_limit:
             from .rate_limit import RateLimitRegistry
 
             RateLimitRegistry.from_job(self).cancel(self.id)
@@ -1432,7 +1444,7 @@ class Job:
 
         if delete_dependents:
             self.delete_dependents(pipeline=pipeline)
-        if not self.has_rate_limit:
+        if not self.has_concurrency_rate_limit:
             # If a rate-limited job is still running (has a live execution), we don't delete the execution.
             # Deleting it could free the job's slot and enqueue another job, going over the allowed concurrency.
             self.execution_registry.delete(job=self, pipeline=connection)  # type: ignore
@@ -1444,7 +1456,7 @@ class Job:
 
         connection.delete(self.key, self.dependents_key, self.dependencies_key, Result.get_key(self.id))
 
-        if self.has_rate_limit:
+        if self.has_concurrency_rate_limit:
             from .rate_limit import RateLimitRegistry
 
             # No-pipeline: if the job has no live execution, release its slot and promote immediately.
