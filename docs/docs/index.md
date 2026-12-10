@@ -226,17 +226,20 @@ job = queue.enqueue_in(timedelta(minutes=30), my_task, job_id='scheduled-task', 
 
 ## Rate Limiting
 
-`RateLimit` limits jobs sharing a `key` across all queues in the same database. It has two modes:
+**Concurrency-based and time-based rate limits are both in beta.**
 
-* [Concurrency](#concurrency-rate-limits): `RateLimit(key, concurrency=n)` holds back new
-  jobs while `n` jobs sharing the key are queued or executing.
-* [Time-based](#time-based-rate-limits): `RateLimit(key, max=n, duration=d)` spreads jobs
-  evenly over time, enqueueing at most `max` eligible per `duration`.
+`RateLimit` controls the rate at which RQ enqueues jobs that share a `key`.
+The limit applies across all queues in the same Redis database. It has two modes:
 
-Both modes control when jobs reach the queue. A job over the limit is held back and placed
-on its queue once the limit allows; from there, workers run it as usual.
+* [Concurrency based](#concurrency-rate-limits): `RateLimit(key, concurrency=n)` allows up to `n`
+jobs with the same key to be enqueued at any given time. Additional jobs wait until a slot opens.
+* [Time based](#time-based-rate-limits): `RateLimit(key, max=n, duration=d)` uses the
+Generic Cell Rate Algorithm (GCRA) to space jobs with the same key evenly over time.
+For example, `max=10, duration=60` enqueues one every six seconds.
 
-### Concurrency Rate Limits
+Both modes control when jobs are queue enqueued and not when the jobs run.
+
+### Concurrency Based Rate Limits
 _New in version 3.0._
 
 Pass `concurrency` to hold back new jobs while that many jobs sharing a key are queued
@@ -249,18 +252,20 @@ from rq import Queue, RateLimit
 queue = Queue(connection=Redis())
 rate_limit = RateLimit(key='reports', concurrency=2)
 
-job_1 = queue.enqueue(generate_report, 1, rate_limit=rate_limit)
-job_2 = queue.enqueue(generate_report, 2, rate_limit=rate_limit)
-job_3 = queue.enqueue(generate_report, 3, rate_limit=rate_limit)
+job_1 = queue.enqueue(generate_report, 1, rate_limit=rate_limit)  # enqueued
+job_2 = queue.enqueue(generate_report, 2, rate_limit=rate_limit)  # enqueued
+job_3 = queue.enqueue(generate_report, 3, rate_limit=rate_limit)  # rate liimted
 ```
 
-The first two jobs are `queued`. The third has the `rate_limited` status and is
-not placed on a queue until one of the first two jobs releases its slot. Waiting
-jobs are admitted in enqueue order, and `at_front=True` still controls where an
-admitted job is placed on its queue.
+The first two jobs are `queued` while the third is `rate_limited`. When one of the
+first two jobs finishes, `job_3` is enqueued. If a waiting job has `at_front=True`,
+it will be enqueued at the front of its queue once admitted.
 
-A key has one concurrency setting: if producers pass different `concurrency` values,
-the key can admit as many jobs as the largest value.
+Use the same `concurrency` value for all jobs that share a key. Each producer
+overwrites the key’s stored limit, so the last value set wins. For example, if
+one producer sets `concurrency=2` and another later sets `concurrency=5`,
+RQ can admit up to five jobs at once. If a producer then sets it back to `2`,
+jobs already queued or running keep their slots.
 
 Rate limits also apply when scheduled jobs become due and when job dependencies
 are satisfied. An immediate retry or repeat keeps its slot; a scheduled one
@@ -270,8 +275,9 @@ deletion releases the slot and admits the next waiting job.
 ### Time-Based Rate Limits
 _New in version 3.1._
 
-Pass `max` and `duration` to spread jobs sharing a key evenly over time. At most `max`
-jobs become eligible per `duration`, given in seconds or as a `timedelta`:
+Use `max` and `duration` to spread jobs sharing a rate limit key evenly over time.
+For example, a limit of 10 jobs per minute makes one job eligible every 6 seconds.
+`duration` accepts seconds or a `timedelta`.
 
 ```python
 from datetime import timedelta
@@ -289,22 +295,15 @@ job_2 = queue.enqueue(send_email, 2, rate_limit=rate_limit)
 job_3 = queue.enqueue(send_email, 3, rate_limit=rate_limit)
 ```
 
-Eligible times are spaced `duration / max` apart, rounded up to the millisecond, so this
-key admits one job every 6 seconds rather than 10 at once. `job_1` is `queued` right away.
-`job_2` and `job_3` are `scheduled` 6 and 12 seconds later in the queue's
-`ScheduledJobRegistry`, so a worker must run [with the scheduler](/docs/scheduling/) to
-move them onto the queue.
+RQ uses the Generic Cell Rate Algorithm (GCRA) to reserve an eligible time for each job.
+Reservations are spaced `duration / max` apart, rounded up to the nearest millisecond.
+In this example, `job_2` and `job_3` wait in the queue’s `ScheduledJobRegistry` with status `scheduled`.
+Time based rate limiting requires at least one worker serving the queue to have the scheduler enabled.
 
-The scheduler checks once a second, so jobs eligible less than a second apart can reach
-the queue together: with `max=5, duration=1`, jobs eligible 200 ms apart arrive in the
-same check.
+Use the same `max` and `duration` for all jobs sharing a key. Each job uses its own settings
+to determine when to enqueue the next job.
 
-Each job advances the key by its own interval, so producers passing different `max` or
-`duration` values get uneven spacing.
-
-Retries, repeats and requeued failed jobs skip the rate limit, and canceling or
-deleting a scheduled job doesn't give its time back.  `enqueue_at()` and `enqueue_in()`
-are not supported.
+Retries, repeats, and requeued failed jobs skip the time-based limit.
 
 ## Job dependencies
 
