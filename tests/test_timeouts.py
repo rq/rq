@@ -1,4 +1,6 @@
+import signal
 import time
+import unittest
 from unittest.mock import patch
 
 from rq import Queue, SimpleWorker
@@ -68,3 +70,43 @@ class TestTimeouts(RQTestCase):
         delattr(mock_signal, 'SIGALRM')
         self.assertFalse(hasattr(mock_signal, 'SIGALRM'))
         self.assertEqual(get_default_death_penalty_class(), TimerDeathPenalty)
+
+
+class TestUnixSignalDeathPenaltyRestoresHandler(unittest.TestCase):
+    def test_restores_previous_sigalrm_handler(self):
+        def previous(signum, frame):
+            return None
+
+        signal.signal(signal.SIGALRM, previous)
+        try:
+            penalty = UnixSignalDeathPenalty(30)
+            with penalty:
+                pass
+            self.assertIs(signal.getsignal(signal.SIGALRM), previous)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+
+    def test_restores_previous_sigalrm_handler_when_pending_alarm_fires(self):
+        # A SIGALRM that is already pending when the block ends can run the
+        # penalty's handler right after signal.alarm(0) returns.
+        def previous(signum, frame):
+            return None
+
+        signal.signal(signal.SIGALRM, previous)
+        try:
+            penalty = UnixSignalDeathPenalty(30)
+            real_alarm = signal.alarm
+
+            def alarm_then_fire(seconds):
+                real_alarm(seconds)
+                if seconds == 0:
+                    penalty.handle_death_penalty(signal.SIGALRM, None)
+
+            with patch('rq.timeouts.signal.alarm', side_effect=alarm_then_fire):
+                with penalty:
+                    pass
+            self.assertIs(signal.getsignal(signal.SIGALRM), previous)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
