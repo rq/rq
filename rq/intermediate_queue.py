@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
-from redis import Redis
+from redis import Redis, WatchError
 
-from rq.utils import now
+from rq.exceptions import UnsupportedCompressionError
+from rq.utils import as_text, current_timestamp, now
 
 if TYPE_CHECKING:
     from .queue import Queue
@@ -96,11 +97,51 @@ class IntermediateQueue:
         """
         self.connection.lrem(self.key, 1, job_id)
 
+    def _restore_to_queue(self, job_id: str) -> bool:
+        """Return one unreadable intermediate entry to its ready queue if the job is idle."""
+        from .executions import ExecutionRegistry
+
+        execution_registry_key = ExecutionRegistry(job_id, self.connection).key
+        first_seen_key = self.get_first_seen_key(job_id)
+
+        while True:
+            try:
+                with self.connection.pipeline() as pipeline:
+                    pipeline.watch(self.key, execution_registry_key, first_seen_key)
+
+                    job_ids = [as_text(value) for value in cast(list[bytes | str], pipeline.lrange(self.key, 0, -1))]
+                    active_executions = cast(
+                        list[bytes | str],
+                        pipeline.zrangebyscore(
+                            execution_registry_key, f'({current_timestamp()}', '+inf', start=0, num=1
+                        ),
+                    )
+                    if job_id not in job_ids or active_executions:
+                        return False
+
+                    pipeline.multi()
+                    pipeline.lrem(self.key, 1, job_id)
+                    pipeline.lpush(self.queue_key, job_id)
+                    pipeline.delete(first_seen_key)
+                    pipeline.execute()
+                    return True
+            except WatchError:
+                continue
+
     def cleanup(self, worker: BaseWorker, queue: Queue) -> None:
         job_ids = self.get_job_ids()
 
         for job_id in job_ids:
-            job = queue.fetch_job(job_id)
+            try:
+                job = queue.fetch_job(job_id)
+            except UnsupportedCompressionError:
+                if job_id in queue.started_job_registry:
+                    continue
+                if self.set_first_seen(job_id):
+                    continue
+                if self.should_be_cleaned_up(job_id):
+                    self._restore_to_queue(job_id)
+                continue
 
             if job_id not in queue.started_job_registry:
                 if not job:
