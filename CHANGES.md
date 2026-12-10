@@ -9,7 +9,7 @@
 * `RQ_KEY_PREFIX` now accepts `/` in prefixes like `myapp/rq`. Thanks @paltman!
 * The Docker release workflow now pushes GitHub-hosted worker images to `ghcr.io/rq/rq/worker`. Thanks @selwin!
 * Fixed typos in the documentation and docstrings. Thanks @sarankumar1325!
-* Documented how to run RQ on Dragonfly. Thanks @ishanjainn!
+* Documented how to run RQ on Valkey and Dragonfly. Thanks @ishanjainn!
 * Ensure jobs that are rate limited in the same second are enqueued in the right order. Thanks @anish-yen!
 * Fixed Redis connection leak in `get_unique_enqueue_script()`. Thanks @ericdelorefice!
 

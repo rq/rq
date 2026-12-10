@@ -124,6 +124,9 @@ SENTINEL: {
 ### Redis-compatible servers
 
 RQ uses standard Redis commands through redis-py, so it also runs on servers that implement the Redis protocol.
+
+[Valkey](https://valkey.io/) works without any extra configuration.
+
 [Dragonfly](https://www.dragonflydb.io/) works if you start it with `--default_lua_flags=allow-undeclared-keys`:
 
 ```console
