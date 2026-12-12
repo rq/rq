@@ -121,6 +121,23 @@ SENTINEL: {
 ```
 
 
+### Redis-compatible servers
+
+RQ uses standard Redis commands through redis-py, so it also runs on servers that implement the Redis protocol.
+
+[Valkey](https://valkey.io/) works without any extra configuration.
+
+[Dragonfly](https://www.dragonflydb.io/) works if you start it with `--default_lua_flags=allow-undeclared-keys`:
+
+```console
+$ dragonfly --default_lua_flags=allow-undeclared-keys
+```
+
+Some of RQ's Lua scripts read job keys that they build inside the script instead of receiving them in `KEYS`.
+Dragonfly rejects that by default with `script tried accessing undeclared key`, which breaks features such as
+concurrency rate limits and `Queue.empty()`. The flag turns the check off.
+
+
 ### Timeout
 
 To avoid potential issues with hanging Redis commands, specifically the blocking `BLPOP` command,
