@@ -164,6 +164,16 @@ class TestDependencies(RQTestCase):
         )
         self.assertEqual(q.job_ids, ['front', 'waiting', 'back'])
 
+    def test_enqueue_at_front_with_met_dependencies(self):
+        """Dependency(enqueue_at_front=True) is honored when the dependencies are already met"""
+        q = Queue(connection=self.connection)
+        parent_job = q.enqueue(say_hello)
+        SimpleWorker([q], connection=q.connection).work(burst=True)
+        q.enqueue(say_hello, job_id='waiting')
+        q.enqueue(say_hello, job_id='front', depends_on=Dependency(jobs=[parent_job], enqueue_at_front=True))
+        q.enqueue(say_hello, job_id='back', depends_on=Dependency(jobs=[parent_job]))
+        self.assertEqual(q.job_ids, ['front', 'waiting', 'back'])
+
     def test_enqueue_many_deferred_job_ttl(self):
         """enqueue_many() makes deferred jobs expire after their ttl, as enqueue() does"""
         q = Queue(connection=self.connection)
