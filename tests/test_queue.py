@@ -17,7 +17,7 @@ from rq.results import Result
 from rq.serializers import JSONSerializer
 from rq.worker import Worker
 from tests import RQTestCase
-from tests.fixtures import echo, say_hello
+from tests.fixtures import div_by_zero, echo, say_hello
 
 
 class MultipleDependencyJob(Job):
@@ -410,6 +410,12 @@ class TestQueue(RQTestCase):
         queue = Queue(is_async=False, connection=self.connection)
         echo_job = queue.enqueue(echo)
         self.assertIsNotNone(echo_job.ended_at)
+
+    def test_synchronous_failed_ended_at(self):
+        queue = Queue(is_async=False, connection=self.connection)
+        job = queue.enqueue(div_by_zero, 1)
+        self.assertEqual(job.get_status(), JobStatus.FAILED)
+        self.assertIsNotNone(job.ended_at)
 
     def test_enqueue_explicit_args(self):
         """enQueue(connection=self.connection) works for both implicit/explicit args."""
