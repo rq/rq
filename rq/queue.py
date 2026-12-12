@@ -1503,7 +1503,7 @@ class Queue:
     ) -> dict[str, list[str]]:
         """Move the given job's eligible dependents from deferred to ready.
 
-        Move dependents whose dependencies are met (and which aren't canceled) to
+        Move deferred jobs whose dependencies are met to
         `ReadyJobRegistry` via `register_jobs`. Usually followed up by
         `enqueue_ready_jobs_by_queue` to enqueue the dependents.
 
@@ -1543,19 +1543,22 @@ class Queue:
                 if not dependent_job_ids:
                     break
 
+                # Different parents can promote the same dependent. Watch its status
+                # before fetching it so only one deferred-to-ready transition commits.
+                pipe.watch(*(self.job_class.key_for(job_id) for job_id in dependent_job_ids))
                 jobs_to_mark_ready = [
                     dependent_job
                     for dependent_job in self.job_class.fetch_many(
                         dependent_job_ids, connection=self.connection, serializer=self.serializer
                     )
                     if dependent_job
+                    and dependent_job.get_status(refresh=False) == JobStatus.DEFERRED
                     and dependent_job.dependencies_are_met(
                         parent_job=job,
                         pipeline=pipe,
                         exclude_job_id=exclude_job_id,
                         refresh_job_status=refresh_job_status,
                     )
-                    and dependent_job.get_status(refresh=False) != JobStatus.CANCELED
                 ]
 
                 pipe.multi()
