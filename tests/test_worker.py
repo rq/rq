@@ -29,6 +29,7 @@ from rq.suspension import resume, suspend
 from rq.utils import as_text, now
 from rq.version import VERSION
 from rq.worker import HerokuWorker, RandomWorker, RoundRobinWorker, WorkerStatus
+from rq.worker_registration import clean_worker_registry
 from tests import RQTestCase, find_empty_redis_database, slow
 from tests.fixtures import (
     CustomJob,
@@ -437,6 +438,7 @@ class TestWorker(RQTestCase):
 
         # Now we try to run the job...
         w = Worker([q], connection=self.connection)
+        w.register_birth()
         job, queue = w.dequeue_job_and_maintain_ttl(10)
         execution = w.prepare_execution(job)
         w.perform_job(job, queue, execution)
@@ -520,6 +522,42 @@ class TestWorker(RQTestCase):
             worker.maintain_heartbeats(job, execution)
 
         self.assertGreater(self.connection.ttl(worker.key), 0)
+
+    def test_heartbeat_registers_worker_again_after_expiry(self):
+        """worker.heartbeat() restores the worker hash and registries after the worker key expired"""
+        queue = Queue(connection=self.connection)
+        worker = Worker([queue], connection=self.connection)
+        worker.register_birth()
+        worker.set_state(WorkerStatus.IDLE)
+
+        # Simulate the worker key expiring and the registries being cleaned,
+        # e.g. after the host slept longer than the worker TTL
+        self.connection.delete(worker.key)
+        clean_worker_registry(queue)
+
+        worker.heartbeat()
+
+        self.assertEqual(Worker.all(queue=queue), [worker])
+        fetched_worker = Worker.find_by_key(worker.key, connection=self.connection)
+        self.assertEqual(fetched_worker.queue_names(), [queue.name])
+        self.assertEqual(fetched_worker.get_state(), WorkerStatus.IDLE)
+
+    def test_maintain_heartbeats_registers_worker_again_after_expiry(self):
+        """worker.maintain_heartbeats() adds a worker whose key expired back to the registries"""
+        queue = Queue(connection=self.connection)
+        worker = Worker([queue], connection=self.connection)
+        worker.register_birth()
+        job = queue.enqueue(say_hello)
+        execution = worker.prepare_execution(job)
+        worker.prepare_job_execution(job)
+        self.connection.delete(worker.key)
+        clean_worker_registry(queue)
+
+        worker.maintain_heartbeats(job, execution)
+
+        self.assertEqual(Worker.all(queue=queue), [worker])
+        fetched_worker = Worker.find_by_key(worker.key, connection=self.connection)
+        self.assertEqual(fetched_worker.get_state(), WorkerStatus.BUSY)
 
     def test_maintain_heartbeats_working_time_from_started_at(self):
         """maintain_heartbeats() measures working time from job.started_at, not execution.created_at"""
@@ -921,6 +959,7 @@ class TestWorker(RQTestCase):
     def test_max_idle_time(self):
         q = Queue(connection=self.connection)
         w = Worker([q])
+        w.register_birth()
         q.enqueue(say_hello, args=('Frank',))
         self.assertIsNotNone(w.dequeue_job_and_maintain_ttl(1))
 
@@ -974,6 +1013,7 @@ class TestWorker(RQTestCase):
         """Not passing a timeout should return immediately with None as a result"""
         q = Queue(connection=self.connection)
         w = Worker([q])
+        w.register_birth()
 
         self.assertIsNone(w.dequeue_job_and_maintain_ttl(None))
 
@@ -1500,6 +1540,7 @@ class TestWorker(RQTestCase):
         """Check that log_job_description True causes job lifespan to be logged on dequeue."""
         q = Queue(connection=self.connection)
         w = Worker([q], connection=self.connection)
+        w.register_birth()
         q.enqueue(say_hello, args=('Frank',), result_ttl=10)
         w.dequeue_job_and_maintain_ttl(10)
         self.assertIn('Frank', mock_logger_info.call_args[0][3])
@@ -1509,6 +1550,7 @@ class TestWorker(RQTestCase):
         """Check that log_job_description False causes job lifespan to not be logged on dequeue."""
         q = Queue(connection=self.connection)
         w = Worker([q], log_job_description=False, connection=self.connection)
+        w.register_birth()
         q.enqueue(say_hello, args=('Frank',), result_ttl=10)
         w.dequeue_job_and_maintain_ttl(10)
         self.assertNotIn('Frank', mock_logger_info.call_args[0][3])
@@ -1765,6 +1807,7 @@ class WorkerShutdownTestCase(TimeoutTestCase, RQTestCase):
         fooq = Queue('foo', connection=self.connection)
         self.assertEqual(fooq.count, 0)
         w = Worker(fooq)
+        w.register_birth()
         sentinel_file = '/tmp/.rq_sentinel_work_horse_death'
         if os.path.exists(sentinel_file):
             os.remove(sentinel_file)
@@ -1806,6 +1849,7 @@ class WorkerShutdownTestCase(TimeoutTestCase, RQTestCase):
         fooq = Queue('foo', connection=self.connection)
         self.assertEqual(fooq.count, 0)
         w = Worker([fooq], job_monitoring_interval=1)
+        w.register_birth()
 
         sentinel_file = '/tmp/.rq_sentinel_work_horse_death'
         if os.path.exists(sentinel_file):
