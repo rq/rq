@@ -11,11 +11,12 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, cast
 
 from croniter import croniter
 from redis import Redis
 from redis.client import Pipeline
+from redis.exceptions import WatchError
 
 from . import cron_job_registry, cron_scheduler_registry
 from .defaults import (
@@ -27,7 +28,7 @@ from .defaults import (
     DEFAULT_RESULT_TTL,
     RQ_KEY_PREFIX,
 )
-from .exceptions import SchedulerNotFound, StopRequested
+from .exceptions import DuplicateSchedulerError, SchedulerNotFound, StopRequested
 from .job import Job
 from .logutils import setup_loghandlers
 from .queue import Queue
@@ -621,13 +622,31 @@ class CronScheduler:
         return schedulers
 
     def register_birth(self) -> None:
-        """Register this scheduler's birth in the scheduler registry and save data to Redis hash"""
+        """Register this scheduler's birth in the scheduler registry and save data to Redis hash.
+
+        Raises DuplicateSchedulerError if a live scheduler with the same name is already registered.
+        """
         self.log.info(f'CronScheduler {self.name}: registering birth...')
 
+        registry_key = cron_scheduler_registry.get_registry_key()
         with self.connection.pipeline() as pipeline:
-            cron_scheduler_registry.register(self, pipeline)
-            self.save(pipeline)
-            pipeline.execute()
+            while True:
+                try:
+                    pipeline.watch(registry_key, self.key)
+                    score = cast(float | None, pipeline.zscore(registry_key, self.name))
+                    if score is not None and score > time.time() - DEFAULT_CRON_SCHEDULER_TTL:
+                        raise DuplicateSchedulerError(f"CronScheduler '{self.name}' is already registered")
+                    pipeline.hlen(self.key)
+
+                    pipeline.multi()
+                    if score is not None:
+                        pipeline.zrem(registry_key, self.name)
+                    cron_scheduler_registry.register(self, pipeline)
+                    self.save(pipeline)
+                    pipeline.execute()
+                    break
+                except WatchError:
+                    continue
 
     def register_death(self, pipeline: Pipeline | None = None) -> None:
         """Register this scheduler's death by removing it from the scheduler registry"""
