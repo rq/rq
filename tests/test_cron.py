@@ -10,13 +10,14 @@ from typing import cast
 from unittest.mock import patch
 
 from redis import Redis
+from redis.exceptions import ResponseError
 
 from rq import Queue, cron, utils
 from rq.connections import get_connection_kwargs
 from rq.cron import CronJob, CronScheduler, _job_data_registry
 from rq.cron_scheduler_registry import get_keys, get_registry_key
 from rq.defaults import DEFAULT_CRON_SCHEDULER_TTL
-from rq.exceptions import SchedulerNotFound
+from rq.exceptions import DuplicateSchedulerError, SchedulerNotFound
 from rq.webhook import Webhook
 from tests import RQTestCase, system_timezone
 from tests.fixtures import div_by_zero, do_nothing, say_hello
@@ -760,6 +761,150 @@ class TestCronScheduler(RQTestCase):
         # Verify scheduler is no longer in registry
         registered_keys = get_keys(self.connection)
         self.assertNotIn(scheduler.name, registered_keys)
+
+    def test_register_birth_duplicate_raises_and_preserves_existing(self):
+        """Registering a duplicate CronScheduler raises DuplicateSchedulerError without overwriting it"""
+        scheduler1 = CronScheduler(connection=self.connection, name='duplicate-cron')
+        scheduler1.register(say_hello, 'default', interval=60)
+        scheduler1.register_birth()
+
+        scheduler2 = CronScheduler(connection=self.connection, name='duplicate-cron')
+        scheduler2.register(do_nothing, 'other', interval=120)
+
+        with self.assertRaises(DuplicateSchedulerError):
+            scheduler2.register_birth()
+
+        # Existing scheduler metadata and jobs must remain intact
+        fetched = CronScheduler.fetch('duplicate-cron', self.connection)
+        self.assertEqual(fetched.created_at, scheduler1.created_at)
+        self.assertEqual([job.func_name for job in fetched.get_jobs()], ['tests.fixtures.say_hello'])
+
+        # Starting a duplicate scheduler must fail without unregistering the live one
+        with patch.object(scheduler2, '_install_signal_handlers'):
+            with self.assertRaises(DuplicateSchedulerError):
+                scheduler2.start()
+
+        self.assertIn('duplicate-cron', get_keys(self.connection))
+
+    def test_register_birth_reclaims_stale_entry(self):
+        """A scheduler restarting with the same name reclaims an expired registry entry"""
+        stale_score = time.time() - DEFAULT_CRON_SCHEDULER_TTL - 10
+        self.connection.zadd(get_registry_key(), {'stale-cron': stale_score})
+
+        scheduler = CronScheduler(connection=self.connection, name='stale-cron')
+        scheduler.register(say_hello, 'default', interval=60)
+        scheduler.register_birth()
+
+        new_score = self.connection.zscore(get_registry_key(), 'stale-cron')
+        self.assertIsNotNone(new_score)
+        self.assertGreater(cast(float, new_score), time.time() - DEFAULT_CRON_SCHEDULER_TTL)
+
+        fetched = CronScheduler.fetch('stale-cron', self.connection)
+        self.assertEqual([job.func_name for job in fetched.get_jobs()], ['tests.fixtures.say_hello'])
+
+        # Once reclaimed, a live duplicate with the same name is rejected
+        duplicate = CronScheduler(connection=self.connection, name='stale-cron')
+        with self.assertRaises(DuplicateSchedulerError):
+            duplicate.register_birth()
+
+    def test_register_birth_watch_error_retries(self):
+        """Concurrent registry updates retry on WatchError for other names and reject same-name races"""
+        # Case 1: another scheduler registers a different name mid-transaction -> retry succeeds
+        other_scheduler = CronScheduler(connection=self.connection, name='other-cron')
+        scheduler = CronScheduler(connection=self.connection, name='target-cron')
+        original_save = scheduler.save
+        save_calls = 0
+
+        def save_after_other_registers(pipeline=None):
+            nonlocal save_calls
+            save_calls += 1
+            if save_calls == 1:
+                other_scheduler.register_birth()
+            return original_save(pipeline)
+
+        with patch.object(scheduler, 'save', side_effect=save_after_other_registers):
+            scheduler.register_birth()
+
+        self.assertEqual(save_calls, 2)
+        self.assertEqual(set(get_keys(self.connection)), {'other-cron', 'target-cron'})
+        self.assertEqual(CronScheduler.fetch('target-cron', self.connection).name, 'target-cron')
+
+        # Case 2: another scheduler registers the SAME name mid-transaction -> retry raises DuplicateSchedulerError
+        scheduler1 = CronScheduler(connection=self.connection, name='race-cron')
+        scheduler1.register(say_hello, 'default', interval=60)
+        scheduler2 = CronScheduler(connection=self.connection, name='race-cron')
+        scheduler2.register(do_nothing, 'other', interval=120)
+        original_save2 = scheduler2.save
+        same_name_raced = False
+
+        def save_after_same_name_registers(pipeline=None):
+            nonlocal same_name_raced
+            if not same_name_raced:
+                same_name_raced = True
+                scheduler1.register_birth()
+            return original_save2(pipeline)
+
+        with patch.object(scheduler2, 'save', side_effect=save_after_same_name_registers):
+            with self.assertRaises(DuplicateSchedulerError):
+                scheduler2.register_birth()
+
+        self.assertTrue(same_name_raced)
+        fetched = CronScheduler.fetch('race-cron', self.connection)
+        self.assertEqual([job.func_name for job in fetched.get_jobs()], ['tests.fixtures.say_hello'])
+
+    def test_register_birth_save_failure_leaves_registry_clean(self):
+        """If save() raises before execute(), no registry entry is written and unregister() is not called"""
+        scheduler = CronScheduler(connection=self.connection, name='rollback-cron')
+
+        with (
+            patch.object(scheduler, 'save', side_effect=RuntimeError('save failed')),
+            patch('rq.cron.cron_scheduler_registry.unregister') as mock_unregister,
+        ):
+            with self.assertRaises(RuntimeError):
+                scheduler.register_birth()
+
+        mock_unregister.assert_not_called()
+        self.assertNotIn('rollback-cron', get_keys(self.connection))
+
+        # Subsequent registration succeeds and rejects a second registration
+        scheduler.register_birth()
+        self.assertIn('rollback-cron', get_keys(self.connection))
+        with self.assertRaises(DuplicateSchedulerError):
+            scheduler.register_birth()
+
+    def test_register_birth_wrongtype_key_leaves_registry_clean(self):
+        """A non-hash value at scheduler.key fails cleanly without leaving an orphaned registry entry"""
+        scheduler = CronScheduler(connection=self.connection, name='wrongtype-cron')
+        self.connection.set(scheduler.key, 'not-a-hash')
+
+        with self.assertRaises(ResponseError):
+            scheduler.register_birth()
+
+        self.assertNotIn('wrongtype-cron', get_keys(self.connection))
+
+        # Deleting the conflicting key allows immediate registration
+        self.connection.delete(scheduler.key)
+        scheduler.register_birth()
+        self.assertIn('wrongtype-cron', get_keys(self.connection))
+
+        # Concurrent non-hash write to scheduler.key mid-transaction triggers WATCH retry and fails cleanly
+        raced = CronScheduler(connection=self.connection, name='wrongtype-race-cron')
+        original_save = raced.save
+        raced_once = False
+
+        def save_after_wrongtype_write(pipeline=None):
+            nonlocal raced_once
+            if not raced_once:
+                raced_once = True
+                self.connection.set(raced.key, 'not-a-hash')
+            return original_save(pipeline)
+
+        with patch.object(raced, 'save', side_effect=save_after_wrongtype_write):
+            with self.assertRaises(ResponseError):
+                raced.register_birth()
+
+        self.assertTrue(raced_once)
+        self.assertNotIn('wrongtype-race-cron', get_keys(self.connection))
 
     def test_heartbeat(self):
         """Test that heartbeat() updates scheduler's timestamp in registry and extends TTL"""
