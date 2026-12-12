@@ -17,12 +17,13 @@ from rq.registry import (
     FailedJobRegistry,
     FinishedJobRegistry,
     ReadyJobRegistry,
+    ScheduledJobRegistry,
     StartedJobRegistry,
     clean_registries,
 )
 from rq.serializers import JSONSerializer
 from rq.utils import as_text, current_timestamp, now
-from rq.worker import Worker
+from rq.worker import SimpleWorker, Worker
 from tests import RQTestCase
 from tests.fixtures import div_by_zero, say_hello
 
@@ -999,6 +1000,185 @@ class TestStartedJobRegistry(RQTestCase):
 
         self.assertFalse(job_not_to_be_executed.is_finished)
         self.assertNotIn(job_not_to_be_executed, finished_job_registry)
+
+    def _start(self, worker):
+        """What a worker does before running a job: dequeue it, prepare its execution, mark it started."""
+        job, _queue = worker.dequeue_job_and_maintain_ttl(None)
+        execution = worker.prepare_execution(job)
+        worker.prepare_job_execution(job, remove_from_intermediate_queue=True)
+        job.started_at = now()
+        return job, execution
+
+    def _reclaim(self, job, execution, name=None):
+        """Expire the execution's lease, run the cleanup every worker does, and let worker B take the job."""
+        self.connection.zadd(self.registry.key, {execution.composite_key: 1}, xx=True)
+        self.registry.cleanup()
+        worker_b = SimpleWorker([self.queue], connection=self.connection, name=name)
+        return self._start(worker_b)
+
+    def test_a_reclaimed_job_ignores_its_previous_execution(self):
+        self.queue.enqueue(say_hello, retry=Retry(max=1))
+        worker_a = SimpleWorker([self.queue], connection=self.connection)
+        job, execution_a = self._start(worker_a)
+        _job_b, execution_b = self._reclaim(job, execution_a)
+
+        # Worker A wakes up and reports its attempt as finished.
+        worker_a.handle_execution_ended(job, self.queue, job.success_callback_timeout)
+        settled = worker_a.handle_job_success(
+            job=job, queue=self.queue, started_job_registry=self.registry, execution=execution_a
+        )
+
+        # The job is still worker B's, which is running it.
+        self.assertIs(settled, False)
+        self.assertEqual(Job.fetch(job.id, connection=self.connection).get_status(), JobStatus.STARTED)
+        self.assertIn((job.id, execution_b.id), self.registry.get_job_and_execution_ids())
+        self.assertNotIn(job.id, FinishedJobRegistry(connection=self.connection))
+        self.assertEqual(self.connection.ttl(job.key), -1)
+
+    def test_a_reclaimed_job_is_not_failed_or_retried_by_its_previous_execution(self):
+        self.queue.enqueue(say_hello, retry=Retry(max=2))
+        worker_a = SimpleWorker([self.queue], connection=self.connection)
+        job, execution_a = self._start(worker_a)
+        _job_b, execution_b = self._reclaim(job, execution_a)
+
+        # Worker A wakes up and reports its attempt as failed.
+        worker_a.handle_execution_ended(job, self.queue, job.failure_callback_timeout)
+        worker_a.handle_job_failure(job, self.queue, started_job_registry=self.registry, execution=execution_a)
+
+        reloaded = Job.fetch(job.id, connection=self.connection)
+        self.assertEqual(reloaded.get_status(), JobStatus.STARTED)
+        self.assertNotIn(job.id, self.queue.get_job_ids())
+        self.assertNotIn(job.id, FailedJobRegistry(connection=self.connection))
+        self.assertIn((job.id, execution_b.id), self.registry.get_job_and_execution_ids())
+
+    def test_a_job_reclaimed_during_the_failure_write_is_not_failed_or_retried(self):
+        """Cleanup reclaims the job and worker B starts it after A's ownership check passes."""
+        self.queue.enqueue(say_hello, retry=Retry(max=2))
+        worker_a = SimpleWorker([self.queue], connection=self.connection)
+        job, execution_a = self._start(worker_a)
+        check = SimpleWorker._execution_was_reclaimed
+        taken = []
+
+        def reclaim_after_check(*args):
+            reclaimed = check(*args)
+            if not taken:
+                taken.append(self._reclaim(job, execution_a))
+            return reclaimed
+
+        with mock.patch.object(SimpleWorker, '_execution_was_reclaimed', side_effect=reclaim_after_check):
+            worker_a.handle_job_failure(job, self.queue, started_job_registry=self.registry, execution=execution_a)
+
+        _job_b, execution_b = taken[0]
+        reloaded = Job.fetch(job.id, connection=self.connection)
+        self.assertEqual(reloaded.get_status(), JobStatus.STARTED)
+        # Cleanup used one retry to hand the job on. A must not use another.
+        self.assertEqual(reloaded.retries_left, 1)
+        self.assertNotIn(job.id, self.queue.get_job_ids())
+        self.assertNotIn(job.id, FailedJobRegistry(connection=self.connection))
+        self.assertIn((job.id, execution_b.id), self.registry.get_job_and_execution_ids())
+
+    def test_a_failure_scheduled_for_retry_commits_in_one_transaction(self):
+        """Scheduling a retry writes the job's status through the watched transaction, not around it."""
+        self.queue.enqueue(say_hello, retry=Retry(max=1, interval=60))
+        worker = SimpleWorker([self.queue], connection=self.connection)
+        job, execution = self._start(worker)
+
+        with mock.patch.object(
+            SimpleWorker, '_execution_was_reclaimed', wraps=SimpleWorker._execution_was_reclaimed
+        ) as check:
+            worker.handle_job_failure(job, self.queue, started_job_registry=self.registry, execution=execution)
+
+        self.assertEqual(check.call_count, 1)
+        reloaded = Job.fetch(job.id, connection=self.connection)
+        self.assertEqual(reloaded.get_status(), JobStatus.SCHEDULED)
+        self.assertEqual(reloaded.retries_left, 0)
+        self.assertIn(job.id, ScheduledJobRegistry(queue=self.queue))
+
+    def test_a_canceled_running_job_still_records_its_result(self):
+        """cancel() also removes the execution from the registry, but doesn't hand the job on."""
+        self.queue.enqueue(say_hello)
+        worker = SimpleWorker([self.queue], connection=self.connection)
+        job, execution = self._start(worker)
+        job.cancel()
+
+        worker.handle_execution_ended(job, self.queue, job.success_callback_timeout)
+        settled = worker.handle_job_success(
+            job=job, queue=self.queue, started_job_registry=self.registry, execution=execution
+        )
+
+        self.assertIs(settled, True)
+        self.assertIsNotNone(job.latest_result())
+
+    def test_canceling_the_new_execution_does_not_let_the_old_one_settle(self):
+        """The cancel exemption belongs to the execution that was canceled, not to every execution."""
+        self.queue.enqueue(say_hello, retry=Retry(max=1))
+        worker_a = SimpleWorker([self.queue], connection=self.connection)
+        job, execution_a = self._start(worker_a)
+        job_b, _execution_b = self._reclaim(job, execution_a)
+        job_b.cancel()
+
+        worker_a.handle_execution_ended(job, self.queue, job.success_callback_timeout)
+        settled = worker_a.handle_job_success(
+            job=job, queue=self.queue, started_job_registry=self.registry, execution=execution_a
+        )
+
+        self.assertIs(settled, False)
+        self.assertEqual(Job.fetch(job.id, connection=self.connection).get_status(), JobStatus.CANCELED)
+        self.assertNotIn(job.id, FinishedJobRegistry(connection=self.connection))
+
+    def test_canceling_the_new_execution_under_the_same_worker_name_does_not_let_the_old_one_settle(self):
+        """A worker that outlives its key can share a name with the next one, so ownership follows the execution."""
+        self.queue.enqueue(say_hello, retry=Retry(max=1))
+        worker_a = SimpleWorker([self.queue], connection=self.connection)
+        job, execution_a = self._start(worker_a)
+        job_b, _execution_b = self._reclaim(job, execution_a, name=worker_a.name)
+        job_b.cancel()
+
+        worker_a.handle_execution_ended(job, self.queue, job.success_callback_timeout)
+        settled = worker_a.handle_job_success(
+            job=job, queue=self.queue, started_job_registry=self.registry, execution=execution_a
+        )
+
+        self.assertIs(settled, False)
+        self.assertEqual(Job.fetch(job.id, connection=self.connection).get_status(), JobStatus.CANCELED)
+        self.assertNotIn(job.id, FinishedJobRegistry(connection=self.connection))
+
+    def test_a_reclaimed_execution_does_not_revive_a_job_deleted_after_finishing(self):
+        """After the job finishes elsewhere with result_ttl=0, a late heartbeat leaves a hash with no status."""
+        self.queue.enqueue(say_hello, retry=Retry(max=1), result_ttl=0)
+        worker_a = SimpleWorker([self.queue], connection=self.connection)
+        job, execution_a = self._start(worker_a)
+        job_b, execution_b = self._reclaim(job, execution_a)
+
+        worker_b = SimpleWorker([self.queue], connection=self.connection)
+        worker_b.handle_execution_ended(job_b, self.queue, job_b.success_callback_timeout)
+        worker_b.handle_job_success(
+            job=job_b, queue=self.queue, started_job_registry=self.registry, execution=execution_b
+        )
+        self.assertFalse(self.connection.exists(job.key))
+        job.heartbeat(now(), 60)
+
+        # Worker A wakes up and reports its attempt as failed, with a retry left on its copy of the job.
+        worker_a.handle_execution_ended(job, self.queue, job.failure_callback_timeout)
+        worker_a.handle_job_failure(job, self.queue, started_job_registry=self.registry, execution=execution_a)
+
+        self.assertNotIn(job.id, self.queue.get_job_ids())
+        self.assertNotIn(job.id, FailedJobRegistry(connection=self.connection))
+        self.assertIsNone(self.connection.hget(job.key, 'status'))
+
+    def test_a_current_execution_still_settles_the_job(self):
+        self.queue.enqueue(say_hello)
+        worker = SimpleWorker([self.queue], connection=self.connection)
+        job, execution = self._start(worker)
+
+        worker.handle_execution_ended(job, self.queue, job.success_callback_timeout)
+        settled = worker.handle_job_success(
+            job=job, queue=self.queue, started_job_registry=self.registry, execution=execution
+        )
+
+        self.assertIs(settled, True)
+        self.assertEqual(Job.fetch(job.id, connection=self.connection).get_status(), JobStatus.FINISHED)
+        self.assertNotIn(job.id, self.registry)
 
     def test_warnings_on_add_remove_and_exception(self):
         """Test backwards compatibility of the .add and .remove methods for
