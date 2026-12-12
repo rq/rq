@@ -93,7 +93,7 @@ def resolve_function_reference(func) -> tuple[Any, str]:
     """
     if inspect.ismethod(func):
         return func.__self__, func.__name__
-    elif inspect.isfunction(func) or inspect.isbuiltin(func):
+    elif inspect.isfunction(func) or inspect.isbuiltin(func) or type(func).__name__ == 'cython_function_or_method':
         return None, f'{func.__module__}.{func.__qualname__}'
     elif isinstance(func, str):
         return None, as_text(func)
