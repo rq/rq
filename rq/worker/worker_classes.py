@@ -157,6 +157,7 @@ class Worker(BaseWorker):
         logged and swallowed here.
         """
         self.log.warning('Worker %s: job %s stopped by user, moving job to FailedJobRegistry', self.name, job.id)
+        self.handle_execution_ended(job, queue, job.stopped_callback_timeout)
         try:
             execute_stopped_callback(job, self.death_penalty_class)
         except Exception:
