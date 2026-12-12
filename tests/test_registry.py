@@ -6,7 +6,7 @@ from unittest.mock import ANY
 import pytest
 
 from rq.defaults import DEFAULT_FAILURE_TTL
-from rq.exceptions import AbandonedJobError, InvalidJobOperation
+from rq.exceptions import AbandonedJobError, InvalidJobOperation, NoSuchJobError
 from rq.executions import Execution
 from rq.job import Dependency, Job, JobStatus, Retry, requeue_job
 from rq.queue import Queue
@@ -92,6 +92,18 @@ class TestRegistry(RQTestCase):
         failed_job_registry = FailedJobRegistry(connection=self.connection)
         failed_job_registry.add(job, ttl=-1)
         self.assertIsNone(failed_job_registry.get_expiration_time(job))
+
+    def test_get_expiration_time_job_not_in_registry(self):
+        """registry.get_expiration_time() raises NoSuchJobError for jobs that are not in the registry"""
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(say_hello)
+        with pytest.raises(NoSuchJobError, match=f'Job {job.id} is not in {self.registry.key}'):
+            self.registry.get_expiration_time(job)
+
+        self.registry.add(job, 5)
+        self.registry.remove(job)
+        with pytest.raises(NoSuchJobError, match=f'Job {job.id} is not in {self.registry.key}'):
+            self.registry.get_expiration_time(job)
 
     def test_add_and_remove(self):
         """Adding and removing job from BaseRegistry."""
