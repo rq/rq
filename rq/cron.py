@@ -86,11 +86,12 @@ class CronJob:
         webhooks: Sequence[Webhook] | None = None,
         name: str = '',
     ):
-        if interval is not None and cron:
+        if interval and cron:
             raise ValueError('Cannot specify both interval and cron parameters')
-        if interval is not None and interval <= 0:
+        # Keep older schedules readable via from_dict(), which restores no callable.
+        if func is not None and interval is not None and interval <= 0:
             raise ValueError('interval must be positive')
-        if interval is None and not cron:
+        if not interval and not cron:
             raise ValueError('Must specify either interval or cron parameter')
 
         if webhooks and (
