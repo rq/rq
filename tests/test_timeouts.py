@@ -77,7 +77,7 @@ class TestUnixSignalDeathPenaltyRestoresHandler(unittest.TestCase):
         def previous(signum, frame):
             return None
 
-        signal.signal(signal.SIGALRM, previous)
+        original = signal.signal(signal.SIGALRM, previous)
         try:
             penalty = UnixSignalDeathPenalty(30)
             with penalty:
@@ -85,7 +85,7 @@ class TestUnixSignalDeathPenaltyRestoresHandler(unittest.TestCase):
             self.assertIs(signal.getsignal(signal.SIGALRM), previous)
         finally:
             signal.alarm(0)
-            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+            signal.signal(signal.SIGALRM, original)
 
     def test_restores_previous_sigalrm_handler_when_pending_alarm_fires(self):
         # A SIGALRM that is already pending when the block ends can run the
@@ -93,7 +93,7 @@ class TestUnixSignalDeathPenaltyRestoresHandler(unittest.TestCase):
         def previous(signum, frame):
             return None
 
-        signal.signal(signal.SIGALRM, previous)
+        original = signal.signal(signal.SIGALRM, previous)
         try:
             penalty = UnixSignalDeathPenalty(30)
             real_alarm = signal.alarm
@@ -109,4 +109,4 @@ class TestUnixSignalDeathPenaltyRestoresHandler(unittest.TestCase):
             self.assertIs(signal.getsignal(signal.SIGALRM), previous)
         finally:
             signal.alarm(0)
-            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+            signal.signal(signal.SIGALRM, original)
