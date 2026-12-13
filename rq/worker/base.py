@@ -758,10 +758,9 @@ class BaseWorker:
             while True:
                 try:
                     if execution is not None:
-                        # Watching the job key makes the ownership check and the writes below one
-                        # transaction: if cleanup reclaims the job and another worker restarts it in
-                        # between, execute() raises WatchError and the check runs again.
-                        pipeline.watch(job.key)
+                        # Cleanup can remove an expired execution without writing
+                        # the job hash if the job was already requeued.
+                        pipeline.watch(job.key, started_job_registry.key)
                         if self._execution_was_reclaimed(pipeline, started_job_registry, job, execution):
                             # Failing or retrying the job now would overlap whoever runs it next.
                             pipeline.reset()
@@ -1535,10 +1534,9 @@ class BaseWorker:
             repeat_intervals = job.repeat_intervals
             while True:
                 try:
-                    # execute() raises WatchError if a dependent is added after
-                    # move_dependents_to_ready reads them, or if the job is reclaimed
-                    # or restarted after the check below; the loop then retries.
-                    pipeline.watch(job.dependents_key, job.key)
+                    # Retry if dependents change or cleanup removes the execution
+                    # between the ownership check and the commit.
+                    pipeline.watch(job.dependents_key, job.key, started_job_registry.key)
                     if self._execution_was_reclaimed(pipeline, started_job_registry, job, execution):
                         pipeline.reset()
                         self._discard_reclaimed_execution(job, execution)

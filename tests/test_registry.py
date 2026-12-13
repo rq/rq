@@ -1050,6 +1050,36 @@ class TestStartedJobRegistry(RQTestCase):
         self.assertNotIn(job.id, FailedJobRegistry(connection=self.connection))
         self.assertIn((job.id, execution_b.id), self.registry.get_job_and_execution_ids())
 
+    def test_cleanup_of_a_requeued_execution_aborts_settlement(self):
+        for success in (True, False):
+            with self.subTest(success=success):
+                self.queue.enqueue(say_hello)
+                worker = SimpleWorker([self.queue], connection=self.connection)
+                job, execution = self._start(worker)
+                worker.handle_execution_ended(job, self.queue, job.success_callback_timeout)
+                self.queue.enqueue_job(job)
+                self.connection.zadd(self.registry.key, {execution.composite_key: 1}, xx=True)
+                check = SimpleWorker._execution_was_reclaimed
+
+                def cleanup_after_check(*args):
+                    reclaimed = check(*args)
+                    if not reclaimed:
+                        # Cleanup drops the expired entry without writing the QUEUED job.
+                        self.registry.cleanup()
+                        replacement = SimpleWorker([self.queue], connection=self.connection)
+                        taken, _ = replacement.dequeue_job_and_maintain_ttl(1)
+                        self.assertEqual(taken.id, job.id)
+                    return reclaimed
+
+                with mock.patch.object(SimpleWorker, '_execution_was_reclaimed', side_effect=cleanup_after_check):
+                    if success:
+                        worker.handle_job_success(job, self.queue, self.registry, execution=execution)
+                    else:
+                        worker.handle_job_failure(job, self.queue, self.registry, execution=execution)
+
+                self.assertEqual(job.get_status(), JobStatus.QUEUED)
+                self.assertIsNone(job.latest_result())
+
     def test_a_failure_scheduled_for_retry_commits_in_one_transaction(self):
         """Scheduling a retry writes the job's status through the watched transaction, not around it."""
         self.queue.enqueue(say_hello, retry=Retry(max=1, interval=60))
