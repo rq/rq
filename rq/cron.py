@@ -86,9 +86,11 @@ class CronJob:
         webhooks: Sequence[Webhook] | None = None,
         name: str = '',
     ):
-        if interval and cron:
+        if interval is not None and cron:
             raise ValueError('Cannot specify both interval and cron parameters')
-        if not interval and not cron:
+        if interval is not None and interval <= 0:
+            raise ValueError('interval must be positive')
+        if interval is None and not cron:
             raise ValueError('Must specify either interval or cron parameter')
 
         if webhooks and (

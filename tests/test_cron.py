@@ -89,6 +89,13 @@ class TestCronScheduler(RQTestCase):
         with self.assertRaises(ValueError):
             scheduler.register(func=say_hello, queue_name=self.queue_name)
 
+    def test_register_rejects_nonpositive_interval(self):
+        scheduler = CronScheduler(connection=self.connection)
+        for interval in (-1, 0):
+            with self.subTest(interval=interval), self.assertRaisesRegex(ValueError, 'interval must be positive'):
+                scheduler.register(func=say_hello, queue_name=self.queue_name, interval=interval)
+        self.assertEqual(scheduler.get_jobs(), [])
+
     def test_enqueue_jobs(self):
         """Test that enqueue_jobs correctly enqueues jobs that are due to run"""
         scheduler = CronScheduler(connection=self.connection)  # Create instance for test
