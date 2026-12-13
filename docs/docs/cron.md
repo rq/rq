@@ -87,7 +87,7 @@ Key concepts:
 
 ### Interval Based
 
-Use the interval parameter to specify execution frequency in seconds.
+Set `interval` to a positive number of seconds between runs.
 
 ```python
 cron.register(my_function, queue_name='default', interval=300)  # Every 5 minutes

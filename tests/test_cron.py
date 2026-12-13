@@ -89,6 +89,15 @@ class TestCronScheduler(RQTestCase):
         with self.assertRaises(ValueError):
             scheduler.register(func=say_hello, queue_name=self.queue_name)
 
+    def test_register_rejects_nonpositive_interval(self):
+        scheduler = CronScheduler(connection=self.connection)
+        for interval in (-1, 0):
+            with self.subTest(interval=interval), self.assertRaisesRegex(ValueError, 'interval must be positive'):
+                scheduler.register(func=say_hello, queue_name=self.queue_name, interval=interval)
+        with self.assertRaises(ValueError):
+            scheduler.register(say_hello, self.queue_name, interval=0, cron='0 9 * * *')
+        self.assertEqual(scheduler.get_jobs(), [])
+
     def test_enqueue_jobs(self):
         """Test that enqueue_jobs correctly enqueues jobs that are due to run"""
         scheduler = CronScheduler(connection=self.connection)  # Create instance for test
@@ -964,6 +973,24 @@ class TestCronScheduler(RQTestCase):
         scheduler1.register_death()
         scheduler2.register_death()
         scheduler3.register_death()
+
+    def test_all_restores_legacy_intervals_for_monitoring(self):
+        scheduler = CronScheduler(self.connection)
+        cron_job = scheduler.register(say_hello, self.queue_name, cron='0 9 * * *')
+        interval_job = scheduler.register(do_nothing, self.queue_name, interval=30)
+        scheduler.register(say_hello, self.queue_name, interval=60)
+
+        # Simulate schedules accepted and saved by older versions.
+        cron_job.interval = 0
+        interval_job.interval = -1
+        scheduler.register_birth()
+
+        (restored,) = CronScheduler.all(self.connection)
+        self.assertEqual(
+            [(job.interval, job.cron) for job in restored.get_jobs()], [(0, '0 9 * * *'), (-1, None), (60, None)]
+        )
+        for job in restored.get_jobs():
+            self.assertIsNone(job.func)
 
     def test_equality(self):
         """Test that CronScheduler equality works correctly"""
