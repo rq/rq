@@ -238,6 +238,15 @@ class TestRegistry(RQTestCase):
         registry = BaseRegistry('foo', connection=self.connection, serializer=JSONSerializer)
         self.assertEqual(registry.get_queue(), Queue('foo', connection=self.connection, serializer=JSONSerializer))
 
+    def test_get_queue_preserves_job_class(self):
+        """A registry built from a queue, and the queue it hands back, keep its job_class."""
+        queue = Queue('foo', connection=self.connection, job_class=CustomJob)
+        registry = StartedJobRegistry(queue=queue)
+        self.assertIs(registry.job_class, CustomJob)
+
+        job = queue.enqueue(say_hello)
+        self.assertIsInstance(registry.get_queue().fetch_job(job.id), CustomJob)
+
 
 class TestFinishedJobRegistry(RQTestCase):
     def setUp(self):
@@ -957,6 +966,27 @@ class TestStartedJobRegistry(RQTestCase):
 
         self.assertIn(job.id, failed_job_registry)
         self.assertNotIn(job, self.registry)
+
+    def test_cleanup_enqueues_dependents_with_the_registrys_job_class(self):
+        """Abandoned-job cleanup enqueues dependents using the registry's job_class."""
+
+        class AlwaysMetJob(CustomJob):
+            def dependencies_are_met(
+                self, parent_job=None, pipeline=None, exclude_job_id=None, refresh_job_status=True
+            ):
+                return True
+
+        queue = Queue(connection=self.connection, job_class=AlwaysMetJob)
+        parent_job = queue.enqueue(say_hello)
+        dependent = queue.enqueue(say_hello, depends_on=parent_job)
+        parent_job.set_status(JobStatus.STARTED)
+        self.connection.zadd(queue.started_job_registry.key, {f'{parent_job.id}:execution_id': 1})
+
+        clean_registries(queue)
+
+        dependent.refresh()
+        self.assertEqual(dependent.get_status(), JobStatus.QUEUED)
+        self.assertIn(dependent.id, queue.get_job_ids())
 
     def test_enqueue_dependents_when_parent_job_is_abandoned(self):
         """Enqueuing parent job's dependencies after moving it to FailedJobRegistry due to AbandonedJobError."""
