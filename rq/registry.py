@@ -58,6 +58,7 @@ class BaseRegistry:
             self.name = queue.name
             self.connection = queue.connection
             self.serializer = queue.serializer
+            job_class = job_class or queue.job_class
         else:
             self.name = name
             self.connection = connection  # type: ignore[assignment]
@@ -182,7 +183,7 @@ class BaseRegistry:
 
     def get_queue(self):
         """Returns Queue object associated with this registry."""
-        return Queue(self.name, connection=self.connection, serializer=self.serializer)
+        return Queue(self.name, connection=self.connection, job_class=self.job_class, serializer=self.serializer)
 
     def get_expiration_time(self, job: Job) -> datetime | None:
         """Returns job's expiration time.
