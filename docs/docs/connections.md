@@ -103,17 +103,17 @@ Using this setting in conjunction with the systemd or docker containers with the
 automatic restart option allows workers and RQ to have a fault-tolerant connection to the redis.
 
 ```python
-SENTINEL: {
-    'INSTANCES':[('remote.host1.org', 26379), ('remote.host2.org', 26379), ('remote.host3.org', 26379)],
+SENTINEL = {
+    'INSTANCES': [('remote.host1.org', 26379), ('remote.host2.org', 26379), ('remote.host3.org', 26379)],
     'MASTER_NAME': 'master',
     'DB': 2,
     'USERNAME': 'redis-user',
     'PASSWORD': 'redis-secret',
     'SOCKET_TIMEOUT': None,
-    'CONNECTION_KWARGS': {  # Eventual addition Redis connection arguments
-        'ssl_ca_path': None,
+    'CONNECTION_KWARGS': {  # Additional Redis connection arguments
+        'socket_connect_timeout': 5,
     },
-    'SENTINEL_KWARGS': {    # Eventual Sentinels connections arguments
+    'SENTINEL_KWARGS': {    # Sentinel connection arguments
         'username': 'sentinel-user',
         'password': 'sentinel-secret',
     },
