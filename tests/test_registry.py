@@ -146,6 +146,26 @@ class TestRegistry(RQTestCase):
         self.assertIsNone(self.connection.zscore(registry.key, job.id))
         self.assertFalse(self.connection.exists(job.key))
 
+    def test_remove_job_by_id_uses_custom_job_class(self):
+        deleted_ids = []
+
+        class TrackingJob(Job):
+            def delete(self, *args, **kwargs):
+                deleted_ids.append(self.id)
+                return super().delete(*args, **kwargs)
+
+        queue = Queue(connection=self.connection, job_class=TrackingJob, serializer=JSONSerializer)
+        registry = queue.finished_job_registry
+        job = queue.create_job(say_hello)
+        job.save()
+        registry.add(job, -1)
+
+        registry.remove(job.id, delete_job=True)
+
+        self.assertNotIn(job, registry)
+        self.assertFalse(self.connection.exists(job.key))
+        self.assertEqual(deleted_ids, [job.id])
+
     def test_get_job_ids(self):
         """Getting job ids from BaseRegistry."""
         timestamp = current_timestamp()
