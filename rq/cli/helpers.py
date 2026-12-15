@@ -319,11 +319,11 @@ def parse_function_args(arguments):
     return args, kwargs
 
 
-def parse_schedule(schedule_in, schedule_at):
+def parse_schedule(schedule_in: str | int | float | None, schedule_at: str | None) -> datetime | None:
     if schedule_in is not None:
         if schedule_at is not None:
             raise click.BadArgumentUsage("You can't specify both --schedule-in and --schedule-at")
-        return now() + timedelta(seconds=parse_timeout(schedule_in))  # ty: ignore[invalid-argument-type]
+        return now() + timedelta(seconds=parse_timeout(schedule_in))
     elif schedule_at is not None:
         return datetime.strptime(schedule_at, '%Y-%m-%dT%H:%M:%S')
 

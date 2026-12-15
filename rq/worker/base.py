@@ -589,7 +589,8 @@ class BaseWorker:
         # One is sent by the pool when it calls `pool.stop_worker()` and another is sent by the OS
         # when user hits Ctrl+C. In this case if we receive the second signal within 1 second,
         # we ignore it.
-        if (now() - self._shutdown_requested_date) < timedelta(seconds=1):  # ty: ignore[unsupported-operator]
+        requested_at = self._shutdown_requested_date
+        if requested_at is not None and (now() - requested_at) < timedelta(seconds=1):
             self.log.debug('Worker %s: shutdown signal ignored, received twice in less than 1 second', self.name)
             return
 
@@ -1056,10 +1057,12 @@ class BaseWorker:
 
     def set_shutdown_requested_date(self):
         """Sets the date on which the worker received a (warm) shutdown request"""
+        requested_at = self._shutdown_requested_date
+        assert requested_at is not None
         self.connection.hset(
             self.key,
             'shutdown_requested_date',
-            utcformat(self._shutdown_requested_date),  # ty: ignore[invalid-argument-type]
+            utcformat(requested_at),
         )
 
     @property
@@ -1152,11 +1155,13 @@ class BaseWorker:
     def unsubscribe(self):
         """Unsubscribe from pubsub channel"""
         if self.pubsub_thread:
+            pubsub = self.pubsub
+            assert pubsub is not None
             self.log.info('Worker %s: unsubscribing from channel %s', self.name, self.pubsub_channel_name)
-            self.pubsub.unsubscribe()  # ty: ignore[missing-union-attribute]
+            pubsub.unsubscribe()
             self.pubsub_thread.stop()
             self.pubsub_thread.join(timeout=1)
-            self.pubsub.close()  # ty: ignore[missing-union-attribute]
+            pubsub.close()
 
     def dequeue_job_and_maintain_ttl(
         self, timeout: int | None, max_idle_time: int | None = None
@@ -1306,12 +1311,13 @@ class BaseWorker:
         if there's an OSError, just passes and `join()`'s the scheduler process,
         waiting for the process to finish.
         """
-        if self.scheduler._process and self.scheduler._process.pid:  # ty: ignore[missing-union-attribute]
+        process = self.scheduler._process if self.scheduler else None
+        if process and process.pid:
             try:
-                os.kill(self.scheduler._process.pid, signal.SIGTERM)  # ty: ignore[missing-union-attribute]
+                os.kill(process.pid, signal.SIGTERM)
             except OSError:
                 pass
-            self.scheduler._process.join()  # ty: ignore[missing-union-attribute]
+            process.join()
 
     def increment_failed_job_count(self, pipeline: Pipeline | None = None):
         """Used to keep the worker stats up to date in Redis.
@@ -1720,7 +1726,9 @@ class BaseWorker:
         try:
             # The fork/spawn child boundary: the execution re-enters the child via
             # fork memory copy or the SpawnWorker re-fetch.
-            self.perform_job(job, queue, self.execution)  # ty: ignore[invalid-argument-type]
+            execution = self.execution
+            assert execution is not None
+            self.perform_job(job, queue, execution)
         except:  # noqa
             os._exit(1)
         os._exit(0)

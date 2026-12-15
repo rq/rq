@@ -197,9 +197,11 @@ class WorkerPool:
         name = uuid4().hex
         process = self.get_worker_process(name, burst=burst, _sleep=_sleep, logging_level=logging_level)
         process.start()
-        worker_data = WorkerData(name=name, pid=process.pid, process=process)  # ty: ignore[invalid-argument-type]
+        pid = process.pid
+        assert pid is not None
+        worker_data = WorkerData(name=name, pid=pid, process=process)
         self.worker_dict[name] = worker_data
-        self.log.debug('Spawned worker: %s with PID %d', name, process.pid)
+        self.log.debug('Spawned worker: %s with PID %d', name, pid)
 
     def start_workers(self, burst: bool = True, _sleep: float = 0, logging_level: str = 'INFO'):
         """

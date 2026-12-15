@@ -429,6 +429,14 @@ def str_to_date(date_str: bytes | str) -> datetime.datetime:
             return utcparse(date_str)
 
 
+@overload
+def parse_timeout(timeout: None) -> None: ...
+
+
+@overload
+def parse_timeout(timeout: int | float | str) -> int: ...
+
+
 def parse_timeout(timeout: int | float | str | None) -> int | None:
     """Transfer all kinds of timeout format to an integer representing seconds"""
     if not isinstance(timeout, numbers.Integral) and timeout is not None:
