@@ -86,7 +86,9 @@ class TimerDeathPenalty(BaseDeathPenalty):
         # Monkey-patch exception with the message ahead of time
         # since PyThreadState_SetAsyncExc can only take a class
         def init_with_message(self, *args, **kwargs):  # noqa
-            super(exception, self).__init__(f'Task exceeded maximum timeout value ({timeout} seconds)')  # ty: ignore[invalid-super-argument]
+            super(exception, self).__init__(  # ty: ignore[invalid-super-argument]
+                f'Task exceeded maximum timeout value ({timeout} seconds)'
+            )
 
         self._exception.__init__ = init_with_message  # ty: ignore[invalid-assignment]
 
@@ -119,7 +121,7 @@ class TimerDeathPenalty(BaseDeathPenalty):
         """Cancels the timer."""
         if self._timeout <= 0:
             return
-        self._timer.cancel()  # ty: ignore[unresolved-attribute]
+        self._timer.cancel()  # ty: ignore[missing-union-attribute]
         self._timer = None
 
 

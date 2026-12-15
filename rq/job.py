@@ -542,7 +542,7 @@ class Job:
             else:
                 return None
 
-        return self._success_callback  # ty: ignore[invalid-return-type]
+        return self._success_callback  # ty: ignore[invalid-explicit-return]
 
     @property
     def success_callback_timeout(self) -> int:
@@ -559,7 +559,7 @@ class Job:
             else:
                 return None
 
-        return self._failure_callback  # ty: ignore[invalid-return-type]
+        return self._failure_callback  # ty: ignore[invalid-explicit-return]
 
     @property
     def failure_callback_timeout(self) -> int:
@@ -640,7 +640,7 @@ class Job:
     def func_name(self) -> str | None:
         if self._func_name is UNEVALUATED:
             self._deserialize_data()
-        return self._func_name  # ty: ignore[invalid-return-type]
+        return self._func_name  # ty: ignore[invalid-explicit-return]
 
     @func_name.setter
     def func_name(self, value):
@@ -662,7 +662,7 @@ class Job:
     def args(self) -> list | tuple:
         if self._args is UNEVALUATED:
             self._deserialize_data()
-        return self._args  # ty: ignore[invalid-return-type]
+        return self._args  # ty: ignore[invalid-explicit-return]
 
     @args.setter
     def args(self, value):
@@ -673,7 +673,7 @@ class Job:
     def kwargs(self) -> dict[str, Any]:
         if self._kwargs is UNEVALUATED:
             self._deserialize_data()
-        return self._kwargs  # ty: ignore[invalid-return-type]
+        return self._kwargs  # ty: ignore[invalid-explicit-return]
 
     @kwargs.setter
     def kwargs(self, value):

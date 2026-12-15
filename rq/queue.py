@@ -1526,7 +1526,10 @@ class Queue:
                 if pipeline is None:
                     pipe.watch(dependents_key)
 
-                dependent_job_ids = {as_text(_id) for _id in pipe.smembers(dependents_key)}  # ty: ignore[invalid-argument-type]
+                dependent_job_ids = {
+                    as_text(_id)  # ty: ignore[invalid-argument-type]
+                    for _id in pipe.smembers(dependents_key)
+                }
 
                 # There's no dependents
                 if not dependent_job_ids:
@@ -1806,8 +1809,8 @@ class Queue:
         except Exception as e:
             # Attach queue information on the exception for improved error
             # reporting
-            e.job_id = job_id  # ty: ignore[unresolved-attribute]
-            e.queue = queue  # ty: ignore[unresolved-attribute]
+            e.job_id = job_id  # ty: ignore[missing-attribute]
+            e.queue = queue  # ty: ignore[missing-attribute]
             raise e
         return job, queue
 

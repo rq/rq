@@ -414,7 +414,7 @@ def backend_class(holder, default_name, override=None) -> type:
     if override is None:
         return getattr(holder, default_name)
     elif isinstance(override, str):
-        return import_attribute(override)  # ty: ignore[invalid-return-type]
+        return import_attribute(override)  # ty: ignore[invalid-explicit-return]
     else:
         return override
 

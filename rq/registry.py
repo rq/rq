@@ -66,7 +66,9 @@ class BaseRegistry:
 
         self.key = self.key_template.format(self.name)
         self.job_class = job_class if job_class else Job
-        self.death_penalty_class = backend_class(self, 'death_penalty_class', override=death_penalty_class)  # ty: ignore[invalid-assignment]
+        self.death_penalty_class = backend_class(  # ty: ignore[invalid-assignment]
+            self, 'death_penalty_class', override=death_penalty_class
+        )
 
     def __len__(self):
         """Returns the number of jobs in this registry"""
@@ -150,7 +152,11 @@ class BaseRegistry:
             if isinstance(job, self.job_class):
                 job_instance = job
             else:
-                job_instance = Job.fetch(job_id, connection=connection, serializer=self.serializer)  # ty: ignore[invalid-argument-type]
+                job_instance = Job.fetch(
+                    job_id,  # ty: ignore[invalid-argument-type]
+                    connection=connection,
+                    serializer=self.serializer,
+                )
             job_instance.delete()
         return result
 
@@ -212,7 +218,11 @@ class BaseRegistry:
             serializer = job.serializer
         else:
             serializer = self.serializer
-            job = self.job_class.fetch(job_or_id, connection=self.connection, serializer=serializer)  # ty: ignore[invalid-argument-type]
+            job = self.job_class.fetch(
+                job_or_id,  # ty: ignore[invalid-argument-type]
+                connection=self.connection,
+                serializer=serializer,
+            )
 
         result = self.connection.zrem(self.key, job.id)
         if not result:
@@ -353,7 +363,7 @@ class StartedJobRegistry(BaseRegistry):
         if score == -1:
             score = '+inf'
 
-        return pipeline.zadd(self.key, {execution.composite_key: score}, xx=xx)  # ty: ignore[invalid-return-type]
+        return pipeline.zadd(self.key, {execution.composite_key: score}, xx=xx)  # ty: ignore[invalid-explicit-return]
 
     def remove_execution(
         self,
@@ -475,7 +485,7 @@ class FailedJobRegistry(BaseRegistry):
         score = timestamp if timestamp is not None else current_timestamp()
         self.connection.zremrangebyscore(self.key, 0, score)
 
-    def add(  # ty: ignore[invalid-method-override]
+    def add(  # ty: ignore[incompatible-method-override]
         self,
         job: Job,
         ttl=None,

@@ -184,7 +184,7 @@ class BaseWorker:
         elif inspect.ismodule(serializer):
             self._serializer_arg = serializer.__name__
         else:
-            self._serializer_arg = f'{serializer.__module__}.{serializer.__qualname__}'  # ty: ignore[unresolved-attribute]
+            self._serializer_arg = f'{serializer.__module__}.{serializer.__qualname__}'  # ty: ignore[missing-attribute]
         self.serializer = resolve_serializer(serializer)
         self.executions: dict[str, Execution] = {}
         self._executions: list[Execution] = []  # cached result of get_current_executions()
@@ -1028,7 +1028,11 @@ class BaseWorker:
 
     def set_shutdown_requested_date(self):
         """Sets the date on which the worker received a (warm) shutdown request"""
-        self.connection.hset(self.key, 'shutdown_requested_date', utcformat(self._shutdown_requested_date))  # ty: ignore[invalid-argument-type]
+        self.connection.hset(
+            self.key,
+            'shutdown_requested_date',
+            utcformat(self._shutdown_requested_date),  # ty: ignore[invalid-argument-type]
+        )
 
     @property
     def shutdown_requested_date(self):
@@ -1121,10 +1125,10 @@ class BaseWorker:
         """Unsubscribe from pubsub channel"""
         if self.pubsub_thread:
             self.log.info('Worker %s: unsubscribing from channel %s', self.name, self.pubsub_channel_name)
-            self.pubsub.unsubscribe()  # ty: ignore[unresolved-attribute]
+            self.pubsub.unsubscribe()  # ty: ignore[missing-union-attribute]
             self.pubsub_thread.stop()
             self.pubsub_thread.join(timeout=1)
-            self.pubsub.close()  # ty: ignore[unresolved-attribute]
+            self.pubsub.close()  # ty: ignore[missing-union-attribute]
 
     def dequeue_job_and_maintain_ttl(
         self, timeout: int | None, max_idle_time: int | None = None
@@ -1271,12 +1275,12 @@ class BaseWorker:
         if there's an OSError, just passes and `join()`'s the scheduler process,
         waiting for the process to finish.
         """
-        if self.scheduler._process and self.scheduler._process.pid:  # ty: ignore[unresolved-attribute]
+        if self.scheduler._process and self.scheduler._process.pid:  # ty: ignore[missing-union-attribute]
             try:
-                os.kill(self.scheduler._process.pid, signal.SIGTERM)  # ty: ignore[unresolved-attribute]
+                os.kill(self.scheduler._process.pid, signal.SIGTERM)  # ty: ignore[missing-union-attribute]
             except OSError:
                 pass
-            self.scheduler._process.join()  # ty: ignore[unresolved-attribute]
+            self.scheduler._process.join()  # ty: ignore[missing-union-attribute]
 
     def increment_failed_job_count(self, pipeline: Pipeline | None = None):
         """Used to keep the worker stats up to date in Redis.
@@ -1429,7 +1433,10 @@ class BaseWorker:
                 )
 
                 self.increment_failed_job_count(pipeline=pipeline)
-                self.increment_total_working_time(job.ended_at - job.started_at, pipeline)  # ty: ignore[unsupported-operator]
+                self.increment_total_working_time(
+                    job.ended_at - job.started_at,  # ty: ignore[unsupported-operator]
+                    pipeline,
+                )
 
                 try:
                     pipeline.execute()
@@ -1444,7 +1451,10 @@ class BaseWorker:
 
         with self.connection.pipeline() as pipeline:
             self.increment_failed_job_count(pipeline=pipeline)
-            self.increment_total_working_time(job.ended_at - job.started_at, pipeline)  # ty: ignore[unsupported-operator]
+            self.increment_total_working_time(
+                job.ended_at - job.started_at,  # ty: ignore[unsupported-operator]
+                pipeline,
+            )
             job._handle_retry_result(
                 queue=queue,
                 pipeline=pipeline,
@@ -1498,7 +1508,10 @@ class BaseWorker:
                         pipeline.multi()
 
                     self.increment_successful_job_count(pipeline=pipeline)
-                    self.increment_total_working_time(job.ended_at - job.started_at, pipeline)  # ty: ignore[unsupported-operator]
+                    self.increment_total_working_time(
+                        job.ended_at - job.started_at,  # ty: ignore[unsupported-operator]
+                        pipeline,
+                    )
 
                     result_ttl = job.get_result_ttl(self.default_result_ttl)
                     if result_ttl != 0:

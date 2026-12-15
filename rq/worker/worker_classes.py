@@ -218,7 +218,7 @@ class SpawnWorker(Worker):
         """Spawns a work horse to perform the actual work using `os.posix_spawn()`."""
         os.environ['RQ_WORKER_ID'] = self.name
         os.environ['RQ_JOB_ID'] = job.id
-        os.environ['RQ_EXECUTION_ID'] = self.execution.id  # ty: ignore[unresolved-attribute]
+        os.environ['RQ_EXECUTION_ID'] = self.execution.id  # ty: ignore[missing-union-attribute]
 
         redis_kwargs = get_connection_kwargs(self.connection)
         if 'path' in redis_kwargs:

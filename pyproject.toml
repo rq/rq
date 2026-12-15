@@ -58,7 +58,7 @@ dev = [
   "pytest-cov>=5",
   "ruff>=0.9.9",
   "tox>=4.24.1",
-  "ty==0.0.89",
+  "ty==1.4.0",
   "types-greenlet>=3.1.0.20241221",
   "types-redis>=4.6.0.20241004",
 ]
@@ -90,7 +90,7 @@ dependencies = [
   "pytest-cov",
   "ruff",
   "tox",
-  "ty==0.0.89",
+  "ty==1.4.0",
   "types-greenlet",
   "types-redis",
   "types-croniter",
@@ -128,6 +128,7 @@ markers = [ "slow", "ssl_test" ]
 
 [tool.ty]
 src.include = [ "rq" ]
+environment.python-platform = "linux"
 analysis.allowed-unresolved-imports = [ "setproctitle" ]
 terminal.error-on-warning = true
 
