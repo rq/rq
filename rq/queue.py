@@ -380,32 +380,19 @@ class Queue:
     def get_job_position(self, job_or_id: Job | str) -> int | None:
         """Returns the position of a job within the queue
 
-        Using Redis before 6.0.6 and redis-py before 3.5.4 has a complexity of
-        worse than O(N) and should not be used for very long job queues. Redis
-        and redis-py version afterwards should support the LPOS command
-        handling job positions within Redis c implementation.
-
         Args:
             job_or_id (Union[Job, str]): The Job instance or Job ID
 
         Returns:
-            _type_: _description_
+            int | None: The job's position, or None if it isn't in the queue
         """
         job_id = cast(str, job_or_id.id if isinstance(job_or_id, self.job_class) else job_or_id)
-
-        if self.get_redis_server_version() >= (6, 0, 6):
-            try:
-                return self.connection.lpos(self.key, job_id)
-            except AttributeError:
-                # not yet implemented by redis-py
-                pass
-
-        if job_id in self.job_ids:
-            return self.job_ids.index(job_id)
-        return None
+        return cast(int | None, self.connection.lpos(self.key, job_id))
 
     def get_job_ids(self, offset: int = 0, length: int = -1) -> list[str]:
         """Returns a slice of job IDs in the queue.
+
+        A length of 0 returns an empty list.
 
         Args:
             offset (int, optional): The offset. Defaults to 0.
@@ -414,6 +401,9 @@ class Queue:
         Returns:
             _type_: _description_
         """
+        if length == 0:
+            return []
+
         start = offset
         if length >= 0:
             end = offset + (length - 1)
@@ -599,7 +589,6 @@ class Queue:
                 None. Callable is deprecated.
             webhooks (Optional[Sequence[Webhook]], optional): Webhooks to send on matching terminal job statuses.
                 Defaults to None.
-            pipeline (Optional[Pipeline], optional): The Redis Pipeline. Defaults to None.
             group_id (Optional[str], optional): A group ID that the job is being added to. Defaults to None.
 
         Raises:
@@ -691,8 +680,13 @@ class Queue:
 
                     pipe.multi()
 
+                    # As in Job.dependencies_are_met(), a failed dependency is met if the job allows failures
+                    met_statuses = [JobStatus.FINISHED]
+                    if job.allow_dependency_failures:
+                        met_statuses.append(JobStatus.FAILED)
+
                     for dependency in dependencies:
-                        if dependency.get_status(refresh=False) != JobStatus.FINISHED:
+                        if dependency.get_status(refresh=False) not in met_statuses:
                             # NOTE: If the following code changes local variables, those values probably have
                             # to be set back to their original values in the handling of WatchError below!
                             job.set_status(JobStatus.DEFERRED, pipeline=pipe)
@@ -890,10 +884,6 @@ class Queue:
         Returns:
             List[Job]: A list of enqueued jobs
         """
-        pipe = pipeline if pipeline is not None else self.connection.pipeline()
-
-        # Add Queue key set
-        pipe.sadd(self.redis_queues_keys, self.key)
 
         jobs_without_dependencies = []
         jobs_with_unmet_dependencies = []
@@ -925,11 +915,22 @@ class Queue:
         # Partition in one pass so that job_datas can be a one-shot iterable.
         job_datas_without_dependencies = []
         job_datas_with_dependencies = []
+        job_ids = set()
         for job_data in job_datas:
+            # Two entries with the same job_id would be saved to the same key, losing one of them
+            if job_data.job_id is not None:
+                if job_data.job_id in job_ids:
+                    raise ValueError(f"Job ID '{job_data.job_id}' appears more than once in enqueue_many()")
+                job_ids.add(job_data.job_id)
             if job_data.depends_on:
                 job_datas_with_dependencies.append(job_data)
             else:
                 job_datas_without_dependencies.append(job_data)
+
+        pipe = pipeline if pipeline is not None else self.connection.pipeline()
+
+        # Add Queue key set
+        pipe.sadd(self.redis_queues_keys, self.key)
 
         # Enqueue jobs without dependencies
         if job_datas_without_dependencies:
@@ -956,13 +957,21 @@ class Queue:
                 pipe.execute()
 
             # Enqueue the jobs whose dependencies have been met
+            at_front_job_ids = {
+                job.id
+                for job, job_data in zip(jobs_with_dependencies, job_datas_with_dependencies)
+                if job_data.at_front
+            }
             jobs_with_met_dependencies, jobs_with_unmet_dependencies = Dependency.get_jobs_with_met_dependencies(
                 jobs_with_dependencies, pipeline=pipe
             )
             jobs_with_met_dependencies = [
-                self._enqueue_job(job, pipeline=pipe, at_front=job.enqueue_at_front)
+                self._enqueue_job(job, pipeline=pipe, at_front=job.enqueue_at_front or job.id in at_front_job_ids)
                 for job in jobs_with_met_dependencies
             ]
+            # As in setup_dependencies(), deferred jobs expire after their ttl
+            for job in jobs_with_unmet_dependencies:
+                job.cleanup(ttl=job.ttl, pipeline=pipe)
             if pipeline is None:
                 pipe.execute()
 
@@ -977,8 +986,10 @@ class Queue:
         Returns:
             Job: _description_
         """
-        job.perform()
-        job.ended_at = now()
+        try:
+            job.perform()
+        finally:
+            job.ended_at = now()
         result_ttl = job.get_result_ttl(default_ttl=DEFAULT_RESULT_TTL)
         with self.connection.pipeline() as pipeline:
             job._handle_success(result_ttl=result_ttl, pipeline=pipeline, worker_name='')
@@ -1478,7 +1489,7 @@ class Queue:
             execute_failure_callback(job, self.death_penalty_class, *sys.exc_info())
             job.send_webhooks(JobStatus.FAILED, exc_string=exc_string)
         else:
-            execute_success_callback(job, self.death_penalty_class, job.return_value())
+            execute_success_callback(job, self.death_penalty_class, job._result)
             job.send_webhooks(JobStatus.FINISHED)
 
         return job
@@ -1759,7 +1770,7 @@ class Queue:
         """
         queue_keys = [queue.key for queue in queues]
         while True:
-            if len(queue_keys) == 1 and get_version(connection) >= (6, 2, 0):
+            if len(queue_keys) == 1:
                 result = cls.lmove(connection, queue_keys[0], timeout)
             else:
                 result = cls.lpop(queue_keys, timeout, connection=connection)

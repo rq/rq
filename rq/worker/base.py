@@ -249,6 +249,7 @@ class BaseWorker:
             self.push_exc_handler(exception_handlers)
 
     def _set_ip_address(self, connection: Redis) -> None:
+        """Set the worker's IP address from CLIENT INFO, falling back to CLIENT LIST."""
         try:
             connection.client_setname(self.name)
         except redis.exceptions.ResponseError:
@@ -257,19 +258,26 @@ class BaseWorker:
             return
 
         try:
+            self.ip_address = str(connection.client_info()['addr'])
+        except (redis.exceptions.ResponseError, KeyError):
+            # redis-py < 6.3 fails to parse CLIENT INFO replies that omit integer fields
+            # (seen with Redis Enterprise). CLIENT LIST still works there.
+            self.ip_address = self._ip_address_from_client_list(connection)
+
+    def _ip_address_from_client_list(self, connection: Redis) -> str:
+        """Get this worker's own address from CLIENT LIST, or 'unknown' when unsupported."""
+        try:
             client_addresses = [
                 client['addr'] for client in connection.client_list() if client.get('name') == self.name
             ]
         except redis.exceptions.ResponseError:
             warnings.warn('CLIENT LIST command not supported, setting ip_address to unknown', Warning)
-            self.ip_address = 'unknown'
-            return
+            return 'unknown'
 
-        if client_addresses:
-            self.ip_address = client_addresses[0]
-        else:
+        if not client_addresses:
             warnings.warn('CLIENT LIST command not supported, setting ip_address to unknown', Warning)
-            self.ip_address = 'unknown'
+            return 'unknown'
+        return client_addresses[0]
 
     @classmethod
     def find_by_key(
@@ -482,6 +490,17 @@ class BaseWorker:
                 queue.release_maintenance_lock()
         self.last_cleaned_at = now()
 
+    def clean_group_registries(self):
+        """Runs maintenance on group registries. Groups are shared by every
+        queue, so one lock covers all workers. The lock expires just before
+        the next maintenance tick so that tick can take it."""
+        # If there are multiple workers running, we only want 1 worker
+        # to run clean_registries().
+        lock_timeout = max(int(self.maintenance_interval) - 1, 1)
+        if Group.acquire_maintenance_lock(self.connection, lock_timeout):
+            self.log.info('Worker %s: cleaning group registries', self.name)
+            Group.clean_registries(connection=self.connection)
+
     def get_redis_server_version(self):
         """Return Redis server version of connection"""
         if not self.redis_server_version:
@@ -533,6 +552,8 @@ class BaseWorker:
 
         signal.signal(signal.SIGINT, self.request_force_stop)
         signal.signal(signal.SIGTERM, self.request_force_stop)
+        if hasattr(signal, 'SIGBREAK'):
+            signal.signal(signal.SIGBREAK, self.request_force_stop)
 
         self.handle_warm_shutdown_request()
         self._shutdown()
@@ -552,8 +573,6 @@ class BaseWorker:
             if self.scheduler:
                 self.stop_scheduler()
         else:
-            if self.scheduler:
-                self.stop_scheduler()
             raise StopRequested()
 
     def request_force_stop(self, signum: int, frame: FrameType | None):
@@ -584,9 +603,16 @@ class BaseWorker:
         raise SystemExit()
 
     def _install_signal_handlers(self):
-        """Installs signal handlers for handling SIGINT and SIGTERM gracefully."""
+        """Installs signal handlers for handling SIGINT and SIGTERM gracefully.
+
+        On Windows, SIGBREAK (CTRL_BREAK_EVENT) is registered as well: processes
+        started with CREATE_NEW_PROCESS_GROUP do not receive Ctrl+C, so task
+        runners use CTRL_BREAK_EVENT to stop them.
+        """
         signal.signal(signal.SIGINT, self.request_stop)
         signal.signal(signal.SIGTERM, self.request_stop)
+        if hasattr(signal, 'SIGBREAK'):
+            signal.signal(signal.SIGBREAK, self.request_stop)
 
     def execute_job(self, job: Job, queue: Queue):
         """To be implemented by subclasses."""
@@ -911,6 +937,8 @@ class BaseWorker:
             date_format=date_format,
             log_format=log_format,
             serializer=self.serializer,
+            job_class=self.job_class,
+            queue_class=self.queue_class,
         )
         self.scheduler.acquire_locks()
         if self.scheduler.acquired_locks:
@@ -1062,7 +1090,7 @@ class BaseWorker:
             if self.scheduler and (not self.scheduler._process or not self.scheduler._process.is_alive()):
                 self.scheduler.acquire_locks(auto_start=True)
         self.clean_registries()
-        Group.clean_registries(connection=self.connection)
+        self.clean_group_registries()
 
     def _pubsub_exception_handler(self, exc: Exception, pubsub: PubSub, pubsub_thread: PubSubWorkerThread) -> None:
         """
@@ -1100,7 +1128,7 @@ class BaseWorker:
         )
 
     def get_heartbeat_ttl(self, job: Job, working_time: float = 0.0) -> int:
-        """Get's the TTL for the next heartbeat.
+        """Gets the TTL for the next heartbeat.
 
         Args:
             job (Job): The Job
@@ -1230,8 +1258,9 @@ class BaseWorker:
 
     def maintain_heartbeats(self, job: Job, execution: Execution):
         """Updates worker, execution and job's last heartbeat fields."""
+        worker_ttl = self.job_monitoring_interval + 60
         with self.connection.pipeline() as pipeline:
-            self.heartbeat(self.job_monitoring_interval + 60, pipeline=pipeline)
+            self.heartbeat(worker_ttl, pipeline=pipeline)
             working_time = (now() - job.started_at).total_seconds() if job.started_at else 0.0
             ttl = int(self.get_heartbeat_ttl(job, working_time=working_time))
 
@@ -1256,9 +1285,11 @@ class BaseWorker:
                 pipeline.delete(job.key)
 
             # like above, check if the worker's hash expired before `self.heartbeat` was able to
-            # update the expiration
+            # update the expiration. The hash can expire again before this pipeline runs, so the
+            # recreated hash needs its own TTL or it never expires.
             if results[0] == 1:
                 pipeline.hset(self.key, mapping=self.serialize())
+                pipeline.expire(self.key, worker_ttl)
 
             pipeline.execute()
 
@@ -1493,6 +1524,8 @@ class BaseWorker:
         self.log.debug('Worker %s: handling successful execution of job %s', self.name, job.id)
 
         with self.connection.pipeline() as pipeline:
+            repeats_left = job.repeats_left
+            repeat_intervals = job.repeat_intervals
             while True:
                 try:
                     # execute() raises WatchError if a dependent is added after
@@ -1564,6 +1597,8 @@ class BaseWorker:
                     self.log.debug('Worker %s: finished handling successful execution of job %s', self.name, job.id)
                     break
                 except redis.exceptions.WatchError:
+                    job.repeats_left = repeats_left
+                    job.repeat_intervals = repeat_intervals
                     continue
 
     def handle_execution_ended(self, job: Job, queue: Queue, heartbeat_ttl: int):
@@ -1675,7 +1710,7 @@ class BaseWorker:
         After fork()'ing, always assure we are generating random sequences
         that are different from the worker.
 
-        os._exit() is the way to exit from childs after a fork(), in
+        os._exit() is the way to exit from child processes after a fork(), in
         contrast to the regular sys.exit()
         """
         random.seed()

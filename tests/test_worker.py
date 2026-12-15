@@ -29,7 +29,7 @@ from rq.suspension import resume, suspend
 from rq.utils import as_text, now
 from rq.version import VERSION
 from rq.worker import HerokuWorker, RandomWorker, RoundRobinWorker, WorkerStatus
-from tests import RQTestCase, find_empty_redis_database, min_redis_version, slow
+from tests import RQTestCase, find_empty_redis_database, slow
 from tests.fixtures import (
     CustomJob,
     access_self,
@@ -58,6 +58,55 @@ class CustomQueue(Queue):
 
 
 class TestWorker(RQTestCase):
+    def test_install_signal_handlers_registers_sigbreak_on_windows(self):
+        """On Windows, SIGBREAK (CTRL_BREAK_EVENT) triggers a warm shutdown like SIGINT/SIGTERM."""
+        w = Worker('foo', connection=self.connection)
+        # 21 is the value of signal.SIGBREAK on Windows
+        with mock.patch.object(signal, 'SIGBREAK', 21, create=True):
+            with mock.patch('rq.worker.base.signal.signal') as mock_signal:
+                w._install_signal_handlers()
+        self.assertEqual(
+            mock_signal.call_args_list,
+            [
+                mock.call(signal.SIGINT, w.request_stop),
+                mock.call(signal.SIGTERM, w.request_stop),
+                mock.call(21, w.request_stop),
+            ],
+        )
+
+    def test_install_signal_handlers_without_sigbreak(self):
+        """On platforms without SIGBREAK only SIGINT and SIGTERM are registered."""
+        w = Worker('foo', connection=self.connection)
+        sigbreak = getattr(signal, 'SIGBREAK', None)
+        if sigbreak is not None:
+            delattr(signal, 'SIGBREAK')
+        try:
+            with mock.patch('rq.worker.base.signal.signal') as mock_signal:
+                w._install_signal_handlers()
+        finally:
+            if sigbreak is not None:
+                signal.SIGBREAK = sigbreak
+        self.assertEqual(
+            mock_signal.call_args_list,
+            [mock.call(signal.SIGINT, w.request_stop), mock.call(signal.SIGTERM, w.request_stop)],
+        )
+
+    def test_request_stop_rearms_sigbreak_to_force_stop(self):
+        """A second CTRL_BREAK_EVENT escalates to a force stop, like a second SIGINT/SIGTERM."""
+        w = Worker('foo', connection=self.connection)
+        with mock.patch.object(signal, 'SIGBREAK', 21, create=True):
+            with mock.patch('rq.worker.base.signal.signal') as mock_signal:
+                with mock.patch.object(w, 'handle_warm_shutdown_request'), mock.patch.object(w, '_shutdown'):
+                    w.request_stop(21, None)
+        self.assertEqual(
+            mock_signal.call_args_list,
+            [
+                mock.call(signal.SIGINT, w.request_force_stop),
+                mock.call(signal.SIGTERM, w.request_force_stop),
+                mock.call(21, w.request_force_stop),
+            ],
+        )
+
     def test_create_worker(self):
         """Worker creation using various inputs."""
 
@@ -178,16 +227,71 @@ class TestWorker(RQTestCase):
         """Worker creation falls back to unknown IP when CLIENT LIST is unsupported."""
         q = Queue('foo', connection=self.connection)
 
+        unsupported = redis.exceptions.ResponseError('unknown command')
         with mock.patch.object(self.connection, 'client_setname') as mock_client_setname:
+            with mock.patch.object(self.connection, 'client_info', side_effect=unsupported):
+                with mock.patch.object(self.connection, 'client_list', side_effect=unsupported):
+                    with pytest.warns(Warning, match='CLIENT LIST command not supported'):
+                        w = Worker([q], connection=self.connection)
+
+        mock_client_setname.assert_called_once_with(w.name)
+        self.assertEqual(w.ip_address, 'unknown')
+
+    def test_create_worker_reads_own_address_with_client_info(self):
+        """Worker creation asks for its own connection instead of listing every client."""
+        q = Queue('foo', connection=self.connection)
+
+        with mock.patch.object(self.connection, 'client_list') as mock_client_list:
+            w = Worker([q], connection=self.connection)
+
+        mock_client_list.assert_not_called()
+        self.assertNotEqual(w.ip_address, 'unknown')
+
+    def test_create_worker_falls_back_to_client_list(self):
+        """Worker creation lists clients when CLIENT INFO is unsupported or its reply cannot be parsed."""
+        q = Queue('foo', connection=self.connection)
+
+        with mock.patch.object(
+            self.connection,
+            'client_info',
+            side_effect=redis.exceptions.ResponseError('unknown subcommand'),
+        ):
             with mock.patch.object(
-                self.connection,
-                'client_list',
-                side_effect=redis.exceptions.ResponseError('unknown command'),
-            ):
+                self.connection, 'client_list', wraps=self.connection.client_list
+            ) as mock_client_list:
+                w = Worker([q], connection=self.connection)
+
+        mock_client_list.assert_called_once()
+        self.assertNotEqual(w.ip_address, 'unknown')
+
+        # CLIENT INFO reply cannot be parsed (redis-py<6.3).
+        with mock.patch.object(self.connection, 'client_setname') as mock_client_setname:
+            with mock.patch.object(self.connection, 'client_info', side_effect=KeyError('qbuf-free')):
+                with mock.patch.object(
+                    self.connection,
+                    'client_list',
+                    side_effect=lambda *args, **kwargs: [
+                        {'addr': '10.0.0.5:51234', 'name': mock_client_setname.call_args[0][0]}
+                    ],
+                ) as mock_client_list:
+                    w = Worker([q], connection=self.connection)
+
+        mock_client_list.assert_called_once()
+        self.assertEqual(w.ip_address, '10.0.0.5:51234')
+
+    def test_create_worker_with_client_list_missing_own_connection(self):
+        """Worker creation falls back to unknown IP when CLIENT LIST does not include its own name."""
+        q = Queue('foo', connection=self.connection)
+
+        with mock.patch.object(
+            self.connection,
+            'client_info',
+            side_effect=redis.exceptions.ResponseError('unknown subcommand'),
+        ):
+            with mock.patch.object(self.connection, 'client_list', return_value=[]):
                 with pytest.warns(Warning, match='CLIENT LIST command not supported'):
                     w = Worker([q], connection=self.connection)
 
-        mock_client_setname.assert_called_once_with(w.name)
         self.assertEqual(w.ip_address, 'unknown')
 
     def test_create_worker_with_unsupported_client_setname(self):
@@ -291,6 +395,22 @@ class TestWorker(RQTestCase):
         self.assertIsInstance(job.meta, dict)
         self.assertIn('unserialized', job.meta.keys())
 
+    def test_retry_keeps_unreadable_meta(self):
+        """A worker that cannot deserialize meta leaves it unchanged when it retries the job."""
+        q = Queue(connection=self.connection)
+        job = q.enqueue(div_by_zero, 1, retry=Retry(max=1), meta={'key': 'value'})
+        # Pickled meta naming a module the worker cannot import
+        unreadable_meta = b'cnot_an_importable_module\nOwner\n.'
+        self.connection.hset(job.key, 'meta', unreadable_meta)
+
+        w = Worker([q], connection=self.connection)
+        w.work(burst=True)
+
+        job.refresh()
+        self.assertEqual(job.retries_left, 0)
+        self.assertIn(job, FailedJobRegistry(queue=q))
+        self.assertEqual(self.connection.hget(job.key, 'meta'), unreadable_meta)
+
     @mock.patch('rq.worker.logger.error')
     def test_deserializing_failure_is_handled(self, mock_logger_error):
         """
@@ -378,6 +498,28 @@ class TestWorker(RQTestCase):
 
         worker.maintain_heartbeats(job, execution)
         self.assertFalse(self.connection.exists(job.key))
+
+    def test_maintain_heartbeats_expires_recreated_worker_key(self):
+        """worker.maintain_heartbeats() sets a TTL on the worker key it recreates"""
+        queue = Queue(connection=self.connection)
+        worker = Worker([queue], connection=self.connection)
+        worker.register_birth()
+        job = queue.enqueue(say_hello)
+        execution = worker.prepare_execution(job)
+        worker.prepare_job_execution(job)
+        self.connection.delete(worker.key)
+
+        serialize = worker.serialize
+
+        def expire_key_then_serialize():
+            # The worker stalls past the key's TTL again before recreating it
+            self.connection.delete(worker.key)
+            return serialize()
+
+        with mock.patch.object(worker, 'serialize', side_effect=expire_key_then_serialize):
+            worker.maintain_heartbeats(job, execution)
+
+        self.assertGreater(self.connection.ttl(worker.key), 0)
 
     def test_maintain_heartbeats_working_time_from_started_at(self):
         """maintain_heartbeats() measures working time from job.started_at, not execution.created_at"""
@@ -1065,7 +1207,6 @@ class TestWorker(RQTestCase):
         self.assertEqual(job.worker_name, worker.name)
         self.assertEqual(self.connection.ttl(job.key), -1)
 
-    @min_redis_version((6, 2, 0))
     def test_prepare_job_execution_removes_key_from_intermediate_queue(self):
         """Prepare job execution removes job from intermediate queue."""
         queue = Queue(connection=self.connection)
@@ -1078,7 +1219,6 @@ class TestWorker(RQTestCase):
         self.assertIsNone(self.connection.lpos(queue.intermediate_queue_key, job.id))
         self.assertEqual(queue.count, 0)
 
-    @min_redis_version((6, 2, 0))
     def test_work_removes_key_from_intermediate_queue(self):
         """Worker removes job from intermediate queue."""
         queue = Queue(connection=self.connection)
