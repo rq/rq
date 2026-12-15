@@ -333,9 +333,10 @@ class RQScheduler:
 
     def release_locks(self):
         """Release locks still owned by this scheduler, leaving locks held by other schedulers untouched"""
-        for name in self._acquired_locks:
+        self._scheduled_job_registries = []
+        for name in self._acquired_locks.copy():
             release_lock(self.connection, self.get_locking_key(name), self.name)
-        self._acquired_locks = set()
+            self._acquired_locks.remove(name)
 
     def start(self):
         self._status = self.Status.STARTED
