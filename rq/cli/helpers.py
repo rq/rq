@@ -319,16 +319,14 @@ def parse_function_args(arguments):
     return args, kwargs
 
 
-def parse_schedule(schedule_in: str | int | float | None, schedule_at: str | None) -> datetime | None:
-    if schedule_in is not None:
-        if schedule_at is not None:
-            raise click.BadArgumentUsage("You can't specify both --schedule-in and --schedule-at")
-        seconds = parse_timeout(schedule_in)
-        assert seconds is not None
-        return now() + timedelta(seconds=seconds)
-    elif schedule_at is not None:
-        return datetime.strptime(schedule_at, '%Y-%m-%dT%H:%M:%S')
-    return None
+def parse_schedule_in(schedule_in: str | int | float) -> datetime:
+    seconds = parse_timeout(schedule_in)
+    assert seconds is not None
+    return now() + timedelta(seconds=seconds)
+
+
+def parse_schedule_at(schedule_at: str) -> datetime:
+    return datetime.strptime(schedule_at, '%Y-%m-%dT%H:%M:%S')
 
 
 class CliConfig:

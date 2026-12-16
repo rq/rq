@@ -11,7 +11,8 @@ from rq import Retry
 from rq import __version__ as version
 from rq.cli.helpers import (
     parse_function_args,
-    parse_schedule,
+    parse_schedule_at,
+    parse_schedule_in,
     pass_cli_config,
     refresh,
     show_both,
@@ -224,7 +225,14 @@ def enqueue(
     if retry_max > 0:
         retry = Retry(retry_max, retry_interval)
 
-    schedule = parse_schedule(schedule_in, schedule_at)
+    if schedule_in is not None and schedule_at is not None:
+        raise click.BadArgumentUsage("You can't specify both --schedule-in and --schedule-at")
+
+    schedule = None
+    if schedule_in is not None:
+        schedule = parse_schedule_in(schedule_in)
+    elif schedule_at is not None:
+        schedule = parse_schedule_at(schedule_at)
 
     queue = cli_config.queue_class(
         queue, connection=cli_config.connection, job_class=cli_config.job_class, serializer=serializer
