@@ -590,7 +590,7 @@ class BaseWorker:
         # when user hits Ctrl+C. In this case if we receive the second signal within 1 second,
         # we ignore it.
         requested_at = self._shutdown_requested_date
-        if requested_at is not None and (now() - requested_at) < timedelta(seconds=1):
+        if requested_at and (now() - requested_at) < timedelta(seconds=1):
             self.log.debug('Worker %s: shutdown signal ignored, received twice in less than 1 second', self.name)
             return
 
@@ -1058,7 +1058,7 @@ class BaseWorker:
     def set_shutdown_requested_date(self):
         """Sets the date on which the worker received a (warm) shutdown request"""
         requested_at = self._shutdown_requested_date
-        assert requested_at is not None
+        assert requested_at
         self.connection.hset(
             self.key,
             'shutdown_requested_date',

@@ -225,20 +225,20 @@ def enqueue(
     if retry_max > 0:
         retry = Retry(retry_max, retry_interval)
 
-    if schedule_in is not None and schedule_at is not None:
+    if schedule_in and schedule_at:
         raise click.BadArgumentUsage("You can't specify both --schedule-in and --schedule-at")
 
     schedule = None
-    if schedule_in is not None:
+    if schedule_in:
         schedule = parse_schedule_in(schedule_in)
-    elif schedule_at is not None:
+    elif schedule_at:
         schedule = parse_schedule_at(schedule_at)
 
     queue = cli_config.queue_class(
         queue, connection=cli_config.connection, job_class=cli_config.job_class, serializer=serializer
     )
 
-    if schedule is None:
+    if not schedule:
         job = queue.enqueue_call(
             function,
             args,
