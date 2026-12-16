@@ -13,7 +13,7 @@ from redis import Redis
 
 from rq import Queue
 from rq.cli import main
-from rq.cli.helpers import CliConfig, parse_function_arg, parse_schedule, read_config_file
+from rq.cli.helpers import CliConfig, parse_function_arg, parse_schedule_at, parse_schedule_in, read_config_file
 from rq.job import Job, JobStatus
 from rq.registry import FailedJobRegistry, ScheduledJobRegistry
 from rq.scheduler import RQScheduler
@@ -748,16 +748,13 @@ class TestRQCli(CLITestCase):
         self.assertNotEqual(result.exit_code, 0)
         self.assertIn('Not found', result.output)
 
-    def test_parse_schedule(self):
-        """executes the rq.cli.helpers.parse_schedule function"""
-        self.assertEqual(parse_schedule(None, '2000-01-23T23:45:01'), datetime(2000, 1, 23, 23, 45, 1))
+    def test_parse_schedule_at(self):
+        self.assertEqual(parse_schedule_at('2000-01-23T23:45:01'), datetime(2000, 1, 23, 23, 45, 1))
 
-        start = datetime.now(timezone.utc) + timedelta(minutes=5)
-        middle = parse_schedule('5m', None)
-        end = datetime.now(timezone.utc) + timedelta(minutes=5)
-        assert middle is not None and start is not None
-        self.assertGreater(middle, start)
-        self.assertLess(middle, end)
+    def test_parse_schedule_in(self):
+        current_time = datetime(2000, 1, 23, tzinfo=timezone.utc)
+        with patch('rq.cli.helpers.now', return_value=current_time):
+            self.assertEqual(parse_schedule_in('5m'), current_time + timedelta(minutes=5))
 
     def test_parse_function_arg(self):
         """executes the rq.cli.helpers.parse_function_arg function"""
