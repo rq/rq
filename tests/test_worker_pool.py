@@ -34,6 +34,10 @@ class TestWorkerPool(RQTestCase):
             set(pool.queues), {Queue('default', connection=self.connection), Queue('foo', connection=self.connection)}
         )
 
+    def test_single_queue_name(self):
+        pool = WorkerPool('default', connection=self.connection)
+        self.assertEqual([q.name for q in pool.queues], ['default'])
+
     # def test_spawn_workers(self):
     #     """Test spawning workers"""
     #     pool = WorkerPool(['default', 'foo'], connection=self.connection, num_workers=2)

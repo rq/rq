@@ -130,6 +130,9 @@ class TestScheduler(RQTestCase):
         self.assertEqual(scheduler._queue_names, {'foo', 'bar'})
         self.assertEqual(scheduler.status, RQScheduler.Status.STOPPED)
 
+        scheduler = RQScheduler('default', connection=self.connection)
+        self.assertEqual(scheduler._queue_names, {'default'})
+
     def test_name(self):
         """Scheduler generates a unique name and derives its hash key from it"""
         scheduler = RQScheduler(['foo'], connection=self.connection)
