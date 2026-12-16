@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 from random import shuffle
 from types import FrameType, TracebackType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 if TYPE_CHECKING:
@@ -1717,9 +1717,7 @@ class BaseWorker:
         try:
             # The fork/spawn child boundary: the execution re-enters the child via
             # fork memory copy or the SpawnWorker re-fetch.
-            execution = self.execution
-            assert execution is not None
-            self.perform_job(job, queue, execution)
+            self.perform_job(job, queue, cast(Execution, self.execution))
         except:  # noqa
             os._exit(1)
         os._exit(0)

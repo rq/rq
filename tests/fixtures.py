@@ -19,7 +19,6 @@ from rq import Queue, get_current_job
 from rq.command import send_kill_horse_command, send_shutdown_command
 from rq.connections import get_connection_kwargs
 from rq.defaults import DEFAULT_JOB_MONITORING_INTERVAL
-from rq.executions import Execution
 from rq.job import Job
 from rq.suspension import resume
 from rq.timeouts import UnixSignalDeathPenalty
@@ -263,7 +262,7 @@ def run_dummy_heroku_worker(sandbox, _imminent_shutdown_delay, connection):
     class TestHerokuWorker(HerokuWorker):
         imminent_shutdown_delay = _imminent_shutdown_delay
 
-        def perform_job(self, job, queue, execution):
+        def perform_job(self, job, queue, execution=None):
             create_file(os.path.join(sandbox, 'started'))
             # have to loop here rather than one sleep to avoid holding the GIL
             # and preventing signals being received
@@ -272,11 +271,8 @@ def run_dummy_heroku_worker(sandbox, _imminent_shutdown_delay, connection):
             create_file(os.path.join(sandbox, 'finished'))
             return True
 
-    queue = Queue('dummy', connection=connection)
-    job = queue.create_job(do_nothing)
-    worker = TestHerokuWorker(queue, connection=connection)
-    worker.execution = Execution(id='test-execution', job_id=job.id, connection=connection)
-    worker.main_work_horse(job, queue)
+    w = TestHerokuWorker(Queue('dummy', connection=connection), connection=connection)
+    w.main_work_horse(None, None)  # type: ignore[no-untyped-call]
 
 
 class DummyQueue:
