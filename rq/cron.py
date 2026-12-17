@@ -88,6 +88,8 @@ class CronJob:
     ):
         if interval and cron:
             raise ValueError('Cannot specify both interval and cron parameters')
+        if interval is not None and interval <= 0:
+            raise ValueError('interval must be positive')
         if not interval and not cron:
             raise ValueError('Must specify either interval or cron parameter')
 
@@ -206,12 +208,22 @@ class CronJob:
 
     def to_dict(self) -> dict[str, Any]:
         """Convert CronJob instance to a dictionary for monitoring purposes"""
+
+        def dump(value: Any) -> str | None:
+            # A job restored by from_dict() may already carry the
+            # non-serializable placeholder; keep it as-is instead of
+            # JSON-encoding it, which would corrupt it on the next
+            # from_dict() (e.g. args becoming a tuple of characters).
+            if value == NOT_JSON_SERIALIZABLE:
+                return NOT_JSON_SERIALIZABLE
+            return safe_json_dumps(value) if value else None
+
         obj = {
             'func_name': self.func_name,
             'name': self.name,
             'queue_name': self.queue_name,
-            'args': safe_json_dumps(self.args) if self.args else None,
-            'kwargs': safe_json_dumps(self.kwargs) if self.kwargs else None,
+            'args': dump(self.args),
+            'kwargs': dump(self.kwargs),
             'interval': self.interval,
             'cron': self.cron,
             'latest_enqueue_time': utcformat(self.latest_enqueue_time) if self.latest_enqueue_time else None,
@@ -222,7 +234,7 @@ class CronJob:
         for k, v in self.job_options.items():
             if v is not None:
                 if k == 'meta':
-                    obj[k] = safe_json_dumps(v)
+                    obj[k] = dump(v)
                 elif k == 'webhooks':
                     obj[k] = json.dumps([webhook.to_dict() for webhook in v])
                 else:
