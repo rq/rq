@@ -4,6 +4,7 @@ import logging
 import sys
 import uuid
 import warnings
+import zlib
 from collections import defaultdict, namedtuple
 from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime, timedelta
@@ -26,7 +27,7 @@ if TYPE_CHECKING:
     from .job import Retry
 
 from .callbacks import Callback, execute_failure_callback, execute_success_callback
-from .defaults import DEFAULT_RESULT_TTL, RQ_KEY_PREFIX
+from .defaults import DEFAULT_FAILURE_TTL, DEFAULT_RESULT_TTL, RQ_KEY_PREFIX
 from .dependency import Dependency
 from .exceptions import DequeueTimeout, NoSuchJobError, UnsupportedCompressionError
 from .intermediate_queue import IntermediateQueue
@@ -38,7 +39,7 @@ from .repeat import Repeat
 from .scripts import save_unique_job, schedule_unique_job
 from .serializers import Serializer, resolve_serializer
 from .types import FunctionReferenceType, JobDependencyType
-from .utils import as_text, backend_class, compact, get_version, import_attribute, now, parse_timeout
+from .utils import as_text, backend_class, compact, current_timestamp, get_version, import_attribute, now, parse_timeout
 from .webhook import Webhook
 
 logger = logging.getLogger('rq.queue')
@@ -1408,6 +1409,21 @@ class Queue:
         else:
             job.save(pipeline=pipeline)
 
+    def _fail_unreadable_job(self, job_id: str, exc_string: str) -> None:
+        """Move a job whose payload can't be decompressed to the FailedJobRegistry.
+
+        The stored payload is left untouched, so a worker that supports the
+        compression format can still requeue the job from the registry.
+        """
+        job_key = self.job_class.key_for(job_id)
+        with self.connection.pipeline() as pipe:
+            pipe.lrem(self.intermediate_queue_key, 1, job_id)
+            pipe.hset(job_key, mapping={'status': JobStatus.FAILED, 'exc_info': zlib.compress(exc_string.encode())})
+            pipe.expire(job_key, DEFAULT_FAILURE_TTL)
+            pipe.zadd(self.failed_job_registry.key, {job_id: current_timestamp() + DEFAULT_FAILURE_TTL})
+            pipe.execute()
+        logger.error('Job %s could not be read, moved to FailedJobRegistry: %s', job_id, exc_string)
+
     def _enqueue_async_job(
         self, job: Job, pipeline: Pipeline | None = None, at_front: bool = False, unique: bool = False
     ) -> Job:
@@ -1780,8 +1796,7 @@ class Queue:
         """
         queue_keys = [queue.key for queue in queues]
         while True:
-            from_intermediate_queue = len(queue_keys) == 1 and get_version(connection) >= (6, 2, 0)
-            if from_intermediate_queue:
+            if len(queue_keys) == 1:
                 result = cls.lmove(connection, queue_keys[0], timeout)
             else:
                 result = cls.lpop(queue_keys, timeout, connection=connection)
@@ -1795,7 +1810,6 @@ class Queue:
                 job_class=job_class,
                 serializer=serializer,
                 death_penalty_class=death_penalty_class,
-                from_intermediate_queue=from_intermediate_queue,
             )
             if job_fetch_result is None:
                 continue
@@ -1810,12 +1824,11 @@ class Queue:
         job_class: type[Job] | None = None,
         serializer: Serializer | str | None = None,
         death_penalty_class: type[BaseDeathPenalty] | None = None,
-        from_intermediate_queue: bool = False,
     ) -> tuple[Job, Queue] | None:
         """Post-pop processing shared by `dequeue_any` and the async worker:
         rebuild the Queue from its key and fetch the Job. Returns None when the
-        job hash no longer exists (caller should dequeue again); attaches
-        job_id/queue metadata to unsupported compression errors.
+        job hash no longer exists or can't be decompressed (caller should
+        dequeue again); attaches job_id/queue metadata to other fetch errors.
         """
         job_cls: type[Job] = backend_class(cls, 'job_class', override=job_class)
         queue = cls.from_queue_key(
@@ -1831,14 +1844,16 @@ class Queue:
             # Silently pass on jobs that don't exist (anymore)
             return None
         except UnsupportedCompressionError as e:
-            if from_intermediate_queue:
-                queue.intermediate_queue._restore_to_queue(job_id)
-            else:
-                queue.push_job_id(job_id, at_front=True)
-            # Attach queue information on the exception for improved error reporting.
+            # This worker can't decompress the payload (e.g. Zstandard data read
+            # on Python < 3.14), so fail the job instead of crashing the worker.
+            queue._fail_unreadable_job(job_id, str(e))
+            return None
+        except Exception as e:
+            # Attach queue information on the exception for improved error
+            # reporting
             e.job_id = job_id  # type: ignore[attr-defined]
             e.queue = queue  # type: ignore[attr-defined]
-            raise
+            raise e
         return job, queue
 
     # Total ordering definition (the rest of the required Python methods are
