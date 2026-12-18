@@ -1,10 +1,11 @@
 import json
+import zlib
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from rq import Queue, Retry
 from rq.exceptions import DuplicateJobError
-from rq.job import Job, JobStatus
+from rq.job import ZSTD_MAGIC, Job, JobStatus, zstd
 from rq.registry import (
     CanceledJobRegistry,
     DeferredJobRegistry,
@@ -42,6 +43,39 @@ class TestQueue(RQTestCase):
         q = Queue('my-queue', connection=self.connection)
         self.assertEqual(q.name, 'my-queue')
         self.assertEqual(str(q), '<Queue my-queue>')
+
+    def test_enqueue_with_zstd(self):
+        """Queue(use_zstd=True) stores job data with Zstandard; Zlib stays the default."""
+        if zstd is None:
+            self.skipTest('Zstandard requires Python 3.14+')
+
+        queue = Queue('zstd', connection=self.connection, use_zstd=True)
+        parent = queue.enqueue(say_hello)
+        in_an_hour = datetime.now(timezone.utc) + timedelta(hours=1)
+        jobs = [
+            parent,
+            queue.enqueue(say_hello, depends_on=parent),
+            *queue.enqueue_many([Queue.prepare_data(say_hello, depends_on=parent)]),
+            queue.enqueue(say_hello, job_id='zstd-unique', unique=True),
+            queue.enqueue_at(in_an_hour, say_hello),
+            queue.enqueue_at(in_an_hour, say_hello, job_id='zstd-unique-scheduled', unique=True),
+        ]
+        for job in jobs:
+            self.assertTrue(self.connection.hget(job.key, 'data').startswith(ZSTD_MAGIC))
+
+        default_job = Queue(connection=self.connection).enqueue(say_hello)
+        self.assertEqual(zlib.decompress(self.connection.hget(default_job.key, 'data')), default_job.data)
+
+    def test_enqueue_with_custom_job_save(self):
+        """Job subclasses that override save() without use_zstd still work."""
+
+        class CustomSaveJob(Job):
+            def save(self, pipeline=None, include_meta=True, include_result=True):
+                return super().save(pipeline=pipeline, include_meta=include_meta, include_result=include_result)
+
+        queue = Queue('custom-save', connection=self.connection, job_class=CustomSaveJob)
+        job = queue.enqueue(say_hello)
+        self.assertEqual(queue.get_job_ids(), [job.id])
 
     def test_create_queue_with_serializer(self):
         """Creating queues with serializer."""

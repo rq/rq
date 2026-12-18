@@ -5,7 +5,7 @@ import pytest
 
 from rq import Queue, Worker
 from rq.intermediate_queue import IntermediateQueue
-from rq.job import JobStatus
+from rq.job import ZSTD_MAGIC, JobStatus
 from rq.maintenance import clean_intermediate_queue
 from tests import RQTestCase
 from tests.fixtures import say_hello
@@ -216,3 +216,23 @@ class TestIntermediateQueue(RQTestCase):
         with pytest.deprecated_call():
             worker = Worker(self.queue, connection=self.connection)
             clean_intermediate_queue(worker, self.queue)
+
+    def test_cleanup_fails_stuck_unreadable_job(self):
+        """A stuck job that can't be decompressed is moved to the FailedJobRegistry after the grace period."""
+        job = self.queue.enqueue(say_hello)
+        self.connection.lmove(self.queue.key, self.intermediate_queue.key)
+        self.connection.hset(job.key, 'data', ZSTD_MAGIC + b'payload')
+        worker = Worker(self.queue, connection=self.connection)
+
+        with patch('rq.job.zstd', None):
+            self.intermediate_queue.cleanup(worker, self.queue)
+            self.assertEqual(self.intermediate_queue.get_job_ids(), [job.id])
+
+            first_seen_key = self.intermediate_queue.get_first_seen_key(job.id)
+            two_minutes_ago = datetime.now(tz=timezone.utc) - timedelta(minutes=2)
+            self.connection.set(first_seen_key, two_minutes_ago.timestamp(), ex=10)
+            self.intermediate_queue.cleanup(worker, self.queue)
+
+        self.assertEqual(self.intermediate_queue.get_job_ids(), [])
+        self.assertIn(job.id, self.queue.failed_job_registry)
+        self.assertEqual(job.get_status(), JobStatus.FAILED)

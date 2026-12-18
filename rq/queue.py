@@ -4,6 +4,7 @@ import logging
 import sys
 import uuid
 import warnings
+import zlib
 from collections import defaultdict, namedtuple
 from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime, timedelta
@@ -26,9 +27,9 @@ if TYPE_CHECKING:
     from .job import Retry
 
 from .callbacks import Callback, execute_failure_callback, execute_success_callback
-from .defaults import DEFAULT_RESULT_TTL, RQ_KEY_PREFIX
+from .defaults import DEFAULT_FAILURE_TTL, DEFAULT_RESULT_TTL, RQ_KEY_PREFIX
 from .dependency import Dependency
-from .exceptions import DequeueTimeout, NoSuchJobError
+from .exceptions import DequeueTimeout, NoSuchJobError, UnsupportedCompressionError
 from .intermediate_queue import IntermediateQueue
 from .job import Job, JobStatus
 from .job_lifecycle import format_exc_info, record_job_failure
@@ -38,7 +39,7 @@ from .repeat import Repeat
 from .scripts import save_unique_job, schedule_unique_job
 from .serializers import Serializer, resolve_serializer
 from .types import FunctionReferenceType, JobDependencyType
-from .utils import as_text, backend_class, compact, get_version, import_attribute, now, parse_timeout
+from .utils import as_text, backend_class, compact, current_timestamp, get_version, import_attribute, now, parse_timeout
 from .webhook import Webhook
 
 logger = logging.getLogger('rq.queue')
@@ -190,6 +191,7 @@ class Queue:
         job_class: str | type[Job] | None = None,
         serializer: Serializer | str | None = None,
         death_penalty_class: type[BaseDeathPenalty] | None = UnixSignalDeathPenalty,
+        use_zstd: bool = False,
         **kwargs,
     ):
         """Initializes a Queue object.
@@ -205,6 +207,8 @@ class Queue:
             serializer (Optional[Union[Serializer, str]], optional): Serializer. Defaults to None.
             death_penalty_class (Type[BaseDeathPenalty, optional): Job class or a string referencing the Job class path.
                 Defaults to UnixSignalDeathPenalty.
+            use_zstd (bool, optional): Whether to use Zstandard compression for jobs.
+                Defaults to False.
         """
         if not connection:
             raise TypeError("Queue() missing 1 required positional argument: 'connection'")
@@ -229,6 +233,7 @@ class Queue:
         self.death_penalty_class = death_penalty_class  # type: ignore[assignment]
 
         self.serializer = resolve_serializer(serializer)
+        self.use_zstd = use_zstd
         self.redis_server_version: tuple[int, int, int] | None = None
 
     def __len__(self):
@@ -691,7 +696,7 @@ class Queue:
                             # to be set back to their original values in the handling of WatchError below!
                             job.set_status(JobStatus.DEFERRED, pipeline=pipe)
                             job.register_dependency(pipeline=pipe)
-                            job.save(pipeline=pipe)
+                            self._save_job(job, pipeline=pipe)
                             job.cleanup(ttl=job.ttl, pipeline=pipe)
                             if pipeline is None:
                                 pipe.execute()
@@ -952,7 +957,7 @@ class Queue:
                 for job_data in job_datas_with_dependencies
             ]
             for job in jobs_with_dependencies:
-                job.save(pipeline=pipe)
+                self._save_job(job, pipeline=pipe)
             if pipeline is None:
                 pipe.execute()
 
@@ -1212,7 +1217,7 @@ class Queue:
         if unique:
             job._status = JobStatus.SCHEDULED
             # Atomic: check uniqueness, save job, add to scheduled registry, register queue
-            schedule_unique_job(self.connection, self.key, registry.key, job, datetime)
+            schedule_unique_job(self.connection, self.key, registry.key, job, datetime, use_zstd=self.use_zstd)
             return job
 
         pipe = pipeline if pipeline is not None else self.connection.pipeline()
@@ -1327,7 +1332,7 @@ class Queue:
             job.enqueue_at_front = True
         pipe = pipeline if pipeline is not None else self.connection.pipeline()
         registry.register(job.rate_limit_concurrency, pipe)
-        job.save(pipeline=pipe)
+        self._save_job(job, pipeline=pipe)
         job.cleanup(ttl=job.ttl, pipeline=pipe)
         registry.add_to_rate_limited(job.id, pipe)
 
@@ -1392,8 +1397,34 @@ class Queue:
             status (JobStatus): The job status to set. Defaults to JobStatus.QUEUED.
         """
         job.set_status(status, pipeline=pipeline)
-        job.save(pipeline=pipeline)
+        self._save_job(job, pipeline=pipeline)
         job.cleanup(ttl=job.ttl, pipeline=pipeline)
+
+    def _save_job(self, job: Job, pipeline: Pipeline) -> None:
+        """Save a job, passing the compression option only when enabled.
+
+        Keeping the default call shape preserves compatibility with custom Job
+        subclasses that override save() without a use_zstd keyword argument.
+        """
+        if self.use_zstd:
+            job.save(pipeline=pipeline, use_zstd=True)
+        else:
+            job.save(pipeline=pipeline)
+
+    def _fail_unreadable_job(self, job_id: str, exc_string: str) -> None:
+        """Move a job whose payload can't be decompressed to the FailedJobRegistry.
+
+        The stored payload is left untouched, so a worker that supports the
+        compression format can still requeue the job from the registry.
+        """
+        job_key = self.job_class.key_for(job_id)
+        with self.connection.pipeline() as pipe:
+            pipe.lrem(self.intermediate_queue_key, 1, job_id)
+            pipe.hset(job_key, mapping={'status': JobStatus.FAILED, 'exc_info': zlib.compress(exc_string.encode())})
+            pipe.expire(job_key, DEFAULT_FAILURE_TTL)
+            pipe.zadd(self.failed_job_registry.key, {job_id: current_timestamp() + DEFAULT_FAILURE_TTL})
+            pipe.execute()
+        logger.error('Job %s could not be read, moved to FailedJobRegistry: %s', job_id, exc_string)
 
     def _enqueue_async_job(
         self, job: Job, pipeline: Pipeline | None = None, at_front: bool = False, unique: bool = False
@@ -1418,7 +1449,7 @@ class Queue:
         if unique:
             # Use atomic Lua script for unique enqueue (check + save + push)
             # Note: pipeline is ignored when unique=True because the Lua script is atomic
-            save_unique_job(self.connection, self.key, job, at_front=at_front)
+            save_unique_job(self.connection, self.key, job, at_front=at_front, use_zstd=self.use_zstd)
         else:
             pipe = pipeline if pipeline is not None else self.connection.pipeline()
 
@@ -1451,7 +1482,7 @@ class Queue:
 
         if unique:
             # Use atomic Lua script for unique check and save (without pushing to queue)
-            save_unique_job(self.connection, self.key, job, enqueue=False)
+            save_unique_job(self.connection, self.key, job, enqueue=False, use_zstd=self.use_zstd)
         else:
             pipe = pipeline if pipeline is not None else self.connection.pipeline()
 
@@ -1798,8 +1829,8 @@ class Queue:
     ) -> tuple[Job, Queue] | None:
         """Post-pop processing shared by `dequeue_any` and the async worker:
         rebuild the Queue from its key and fetch the Job. Returns None when the
-        job hash no longer exists (caller should dequeue again); attaches
-        job_id/queue metadata to other fetch errors.
+        job hash no longer exists or can't be decompressed (caller should
+        dequeue again); attaches job_id/queue metadata to other fetch errors.
         """
         job_cls: type[Job] = backend_class(cls, 'job_class', override=job_class)
         queue = cls.from_queue_key(
@@ -1813,6 +1844,11 @@ class Queue:
             job = job_cls.fetch(job_id, connection=connection, serializer=serializer)
         except NoSuchJobError:
             # Silently pass on jobs that don't exist (anymore)
+            return None
+        except UnsupportedCompressionError as e:
+            # This worker can't decompress the payload (e.g. Zstandard data read
+            # on Python < 3.14), so fail the job instead of crashing the worker.
+            queue._fail_unreadable_job(job_id, str(e))
             return None
         except Exception as e:
             # Attach queue information on the exception for improved error

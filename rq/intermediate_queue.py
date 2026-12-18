@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 from redis import Redis
 
+from rq.exceptions import UnsupportedCompressionError
 from rq.utils import now
 
 if TYPE_CHECKING:
@@ -100,7 +101,14 @@ class IntermediateQueue:
         job_ids = self.get_job_ids()
 
         for job_id in job_ids:
-            job = queue.fetch_job(job_id)
+            try:
+                job = queue.fetch_job(job_id)
+            except UnsupportedCompressionError as e:
+                # Give a worker that can read the job the same grace period as other jobs.
+                in_progress = job_id in queue.started_job_registry or self.set_first_seen(job_id)
+                if not in_progress and self.should_be_cleaned_up(job_id):
+                    queue._fail_unreadable_job(job_id, str(e))
+                continue
 
             if job_id not in queue.started_job_registry:
                 if not job:

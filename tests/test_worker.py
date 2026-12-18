@@ -21,7 +21,7 @@ import redis.exceptions
 from rq import Queue, SimpleWorker, Worker
 from rq.connections import get_connection_kwargs
 from rq.defaults import DEFAULT_MAINTENANCE_TASK_INTERVAL, DEFAULT_WORKER_TTL
-from rq.job import Job, JobStatus, Retry
+from rq.job import ZSTD_MAGIC, Job, JobStatus, Retry, zstd
 from rq.registry import FailedJobRegistry, FinishedJobRegistry, StartedJobRegistry
 from rq.results import Result
 from rq.serializers import JSONSerializer
@@ -443,6 +443,39 @@ class TestWorker(RQTestCase):
 
         # An exception should be logged here at ERROR level
         self.assertIn('DeserializationError', mock_logger_error.call_args[0][3])
+
+    def test_worker_executes_zstd_job(self):
+        """A worker executes a Zstandard-compressed job when Zstandard is available."""
+        if zstd is None:
+            self.skipTest('Zstandard is not available')
+
+        queue = Queue('zstd-worker-exec', connection=self.connection, use_zstd=True)
+        job = queue.enqueue(say_hello, 'Lionel')
+        worker = Worker([queue], connection=self.connection)
+
+        self.assertTrue(worker.work(burst=True))
+        self.assertEqual(job.get_status(refresh=True), JobStatus.FINISHED)
+
+    def test_unreadable_job_moved_to_failed_registry(self):
+        """A job this worker can't decompress is failed, and the worker keeps going."""
+        queue = Queue('unreadable', connection=self.connection)
+        other_queue = Queue('unreadable-other', connection=self.connection)
+        unreadable_payload = ZSTD_MAGIC + b'payload'
+
+        for queues in ([queue], [queue, other_queue]):  # LMOVE and LPOP dequeue paths
+            unreadable_job = queue.enqueue(say_hello)
+            following_job = queue.enqueue(say_hello)
+            self.connection.hset(unreadable_job.key, 'data', unreadable_payload)
+
+            with mock.patch('rq.job.zstd', None):
+                self.assertTrue(Worker(queues, connection=self.connection).work(burst=True))
+
+            self.assertIn(unreadable_job.id, queue.failed_job_registry)
+            self.assertEqual(unreadable_job.get_status(), JobStatus.FAILED)
+            self.assertEqual(self.connection.hget(unreadable_job.key, 'data'), unreadable_payload)
+            self.assertEqual(following_job.get_status(), JobStatus.FINISHED)
+            self.assertEqual(queue.get_job_ids(), [])
+            self.assertEqual(queue.intermediate_queue.get_job_ids(), [])
 
     def test_heartbeat(self):
         """Heartbeat saves last_heartbeat"""

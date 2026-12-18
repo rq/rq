@@ -5,12 +5,13 @@ import time
 import zlib
 from datetime import datetime, timezone
 from pickle import dumps, loads
+from unittest.mock import patch
 from uuid import uuid4
 
 from rq.defaults import CALLBACK_TIMEOUT
-from rq.exceptions import DeserializationError, InvalidJobOperation, NoSuchJobError
+from rq.exceptions import DeserializationError, InvalidJobOperation, NoSuchJobError, UnsupportedCompressionError
 from rq.executions import Execution
-from rq.job import Callback, Job, JobStatus, cancel_job, get_current_job
+from rq.job import ZSTD_MAGIC, Callback, Job, JobStatus, cancel_job, get_current_job, zstd
 from rq.queue import Queue
 from rq.registry import (
     CanceledJobRegistry,
@@ -422,6 +423,31 @@ class TestJob(RQTestCase):
         self.connection.hset(job.key, 'data', job_data)
         job.refresh()
         self.assertEqual(job.data, job_data)
+
+    def test_zstd_compression(self):
+        """Job.save(use_zstd=True) stores data and exc_info with Zstandard."""
+        if zstd is None:
+            self.skipTest('Zstandard requires Python 3.14+')
+
+        job = Job.create(func=fixtures.say_hello, args=('Lionel',), connection=self.connection)
+        job._exc_info = 'Test exception information'
+        job.save(use_zstd=True)
+
+        self.assertTrue(self.connection.hget(job.key, 'data').startswith(ZSTD_MAGIC))
+        self.assertTrue(self.connection.hget(job.key, 'exc_info').startswith(ZSTD_MAGIC))
+        fetched_job = Job.fetch(job.id, connection=self.connection)
+        self.assertEqual(fetched_job.data, job.data)
+        self.assertEqual(fetched_job.exc_info, 'Test exception information')
+
+    def test_zstd_data_requires_zstd_support(self):
+        """Fetching a Zstandard job without Zstandard support raises UnsupportedCompressionError."""
+        job = Job.create(func=fixtures.say_hello, connection=self.connection)
+        job.save()
+        self.connection.hset(job.key, 'data', ZSTD_MAGIC + b'payload')
+
+        with patch('rq.job.zstd', None):
+            with self.assertRaises(UnsupportedCompressionError):
+                Job.fetch(job.id, connection=self.connection)
 
     def test_custom_meta_is_persisted(self):
         """Additional meta data on jobs are stored persisted correctly."""
