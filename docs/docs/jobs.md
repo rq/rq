@@ -269,7 +269,7 @@ $ rq worker --serializer rq.serializers.JSONSerializer
 
 ## Compressing Stored Job Data
 
-RQ uses Zlib to compress job data and exception information by default. To use Zstandard when enqueueing jobs, pass
+RQ compresses job data with Zlib by default. On Python 3.14+, you can use Zstandard instead by passing
 `use_zstd=True` to `Queue`:
 
 ```python
@@ -277,11 +277,8 @@ queue = Queue(connection=connection, use_zstd=True)
 job = queue.enqueue('my_module.count_words', 'https://example.com')
 ```
 
-For a direct save, pass `job.save(use_zstd=True)`. This setting applies per write; calls to `Job.save()` without it use
-Zlib, restored jobs do not retain compression state, and existing Zlib-compressed jobs remain readable.
-
-Ensure all workers run Python >= 3.14 before enqueueing jobs using Zstandard compression.
-
+Jobs already compressed with Zlib remain readable. Make sure all workers run Python 3.14 or newer before enabling
+this: a worker that can't read a Zstandard-compressed job moves it to the `FailedJobRegistry`.
 
 ## Accessing The "current" Job from within the job function
 

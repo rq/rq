@@ -17,6 +17,7 @@ from uuid import uuid4
 from redis import WatchError
 
 try:
+    # compression.zstd is new in Python 3.14; importlib keeps mypy happy on older versions.
     zstd: Any = importlib.import_module('compression.zstd')
 except ImportError:
     zstd = None
@@ -71,13 +72,10 @@ def _compress(data: bytes, use_zstd: bool = False) -> bytes:
 
 def _decompress(data: bytes) -> bytes:
     """Decompress Zstandard, Zlib, or legacy uncompressed data."""
-    if data.startswith(ZSTD_MAGIC) and zstd is None:
-        raise UnsupportedCompressionError('Cannot decompress Zstandard data without Zstandard support.')
-    if zstd is not None:
-        try:
-            return zstd.decompress(data)
-        except zstd.ZstdError:
-            pass
+    if data.startswith(ZSTD_MAGIC):
+        if zstd is None:
+            raise UnsupportedCompressionError('Cannot decompress Zstandard data without Zstandard support.')
+        return zstd.decompress(data)
 
     try:
         return zlib.decompress(data)
@@ -1114,13 +1112,7 @@ class Job:
             raise NoSuchJobError(f'No such job: {self.key}')
         self.restore(data)
 
-    def to_dict(
-        self,
-        include_meta: bool = True,
-        include_result: bool = True,
-        *,
-        use_zstd: bool = False,
-    ) -> dict:
+    def to_dict(self, include_meta: bool = True, include_result: bool = True, use_zstd: bool = False) -> dict:
         """Returns a serialization of the current job instance
 
         You can exclude serializing the `meta` dictionary by setting
@@ -1179,11 +1171,7 @@ class Job:
             except:  # noqa
                 obj['result'] = 'Unserializable return value'
         if self._exc_info is not None and include_result:
-            obj['exc_info'] = _compress(
-                str(self._exc_info).encode('utf-8'),
-                use_zstd=use_zstd,
-            )
-
+            obj['exc_info'] = _compress(str(self._exc_info).encode('utf-8'), use_zstd=use_zstd)
         if self.timeout is not None:
             obj['timeout'] = self.timeout
         if self._success_callback_timeout is not None:
@@ -1222,7 +1210,6 @@ class Job:
         pipeline: Pipeline | None = None,
         include_meta: bool = True,
         include_result: bool = True,
-        *,
         use_zstd: bool = False,
     ):
         """Dumps the current job instance to its corresponding Redis key.
@@ -1243,14 +1230,9 @@ class Job:
         key = self.key
         connection = pipeline if pipeline is not None else self.connection
 
-        if use_zstd:
-            mapping = self.to_dict(
-                include_meta=include_meta,
-                include_result=include_result,
-                use_zstd=True,
-            )
-        else:
-            mapping = self.to_dict(include_meta=include_meta, include_result=include_result)
+        # Only pass use_zstd when set, so subclasses that override to_dict() without it keep working.
+        extra = {'use_zstd': True} if use_zstd else {}
+        mapping = self.to_dict(include_meta=include_meta, include_result=include_result, **extra)
         connection.hset(key, mapping=mapping)
 
     def save_meta(self):
