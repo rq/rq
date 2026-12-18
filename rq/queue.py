@@ -16,6 +16,7 @@ from typing import (
 )
 
 from redis import WatchError
+from redis.exceptions import ResponseError
 
 from .timeouts import BaseDeathPenalty, UnixSignalDeathPenalty
 
@@ -514,7 +515,14 @@ class Queue:
         """
         COMPACT_QUEUE = f'{self.redis_queue_namespace_prefix}_compact:{uuid.uuid4()}'  # noqa
 
-        self.connection.rename(self.key, COMPACT_QUEUE)
+        try:
+            self.connection.rename(self.key, COMPACT_QUEUE)
+        except ResponseError as e:
+            # RENAME fails if the key doesn't exist. Redis deletes empty lists,
+            # so the queue is empty and there is nothing to compact.
+            if 'no such key' not in str(e).lower():
+                raise
+            return
         while True:
             job_id = self.connection.lpop(COMPACT_QUEUE)
             if job_id is None:
