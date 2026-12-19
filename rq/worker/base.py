@@ -570,8 +570,7 @@ class BaseWorker:
                 'Worker %s: stopping after current horse is finished. Press Ctrl+C again for a cold shutdown.',
                 self.name,
             )
-            if self.scheduler:
-                self.stop_scheduler()
+            self.stop_scheduler()
         else:
             raise StopRequested()
 
@@ -1149,13 +1148,12 @@ class BaseWorker:
 
     def unsubscribe(self):
         """Unsubscribe from pubsub channel"""
-        if self.pubsub_thread:
-            pubsub = cast('PubSub', self.pubsub)
+        if self.pubsub and self.pubsub_thread:
             self.log.info('Worker %s: unsubscribing from channel %s', self.name, self.pubsub_channel_name)
-            pubsub.unsubscribe()
+            self.pubsub.unsubscribe()
             self.pubsub_thread.stop()
             self.pubsub_thread.join(timeout=1)
-            pubsub.close()
+            self.pubsub.close()
 
     def dequeue_job_and_maintain_ttl(
         self, timeout: int | None, max_idle_time: int | None = None
@@ -1294,17 +1292,12 @@ class BaseWorker:
 
     def teardown(self):
         if not self.is_horse:
-            if self.scheduler:
-                self.stop_scheduler()
+            self.stop_scheduler()
             self.register_death()
             self.unsubscribe()
 
     def stop_scheduler(self):
-        """Ensure scheduler process is stopped
-        Will send the kill signal to scheduler process,
-        if there's an OSError, just passes and `join()`'s the scheduler process,
-        waiting for the process to finish.
-        """
+        """Terminate the scheduler process, if running, and wait for it to exit."""
         process = self.scheduler._process if self.scheduler else None
         if process and process.pid:
             try:

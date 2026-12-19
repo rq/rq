@@ -319,7 +319,7 @@ def parse_function_args(arguments):
     return args, kwargs
 
 
-def parse_schedule_in(schedule_in: str | int | float) -> datetime:
+def parse_schedule_in(schedule_in: str) -> datetime:
     seconds = cast(int, parse_timeout(schedule_in))
     return now() + timedelta(seconds=seconds)
 

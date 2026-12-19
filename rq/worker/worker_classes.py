@@ -219,10 +219,9 @@ class SpawnWorker(Worker):
 
     def fork_work_horse(self, job: Job, queue: Queue):
         """Spawns a work horse to perform the actual work using `os.posix_spawn()`."""
-        execution = cast('Execution', self.execution)
         os.environ['RQ_WORKER_ID'] = self.name
         os.environ['RQ_JOB_ID'] = job.id
-        os.environ['RQ_EXECUTION_ID'] = execution.id
+        os.environ['RQ_EXECUTION_ID'] = cast('Execution', self.execution).id
 
         redis_kwargs = get_connection_kwargs(self.connection)
         if 'path' in redis_kwargs:

@@ -117,7 +117,7 @@ class TimerDeathPenalty(BaseDeathPenalty):
 
     def cancel_death_penalty(self):
         """Cancels the timer."""
-        if self._timer is not None:
+        if self._timer:
             self._timer.cancel()
             self._timer = None
 

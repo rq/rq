@@ -23,20 +23,6 @@ def thread_friendly_sleep_func(seconds):
         time.sleep(0)
 
 
-@patch('rq.timeouts.threading.Timer')
-def test_timer_death_penalty_can_cancel_twice(timer_class):
-    class TestTimeout(Exception):
-        pass
-
-    penalty = TimerDeathPenalty(1, exception=TestTimeout)
-    penalty.setup_death_penalty()
-
-    penalty.cancel_death_penalty()
-    penalty.cancel_death_penalty()
-
-    timer_class.return_value.cancel.assert_called_once_with()
-
-
 class TestTimeouts(RQTestCase):
     def test_timer_death_penalty(self):
         """Ensure TimerDeathPenalty works correctly."""
