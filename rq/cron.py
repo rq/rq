@@ -752,11 +752,14 @@ def create_cron(connection: Redis) -> CronScheduler:
     """Create a CronScheduler instance with all registered jobs"""
     cron_instance = CronScheduler(connection=connection)
 
-    # Snapshot and consume the registry so a second call doesn't re-register the same jobs
+    # Snapshot the registry so a second call doesn't re-register the same jobs.
+    # Only consume the staged definitions once every job has registered, so a
+    # failure (for example a non-positive interval) leaves the whole batch in
+    # place instead of dropping the valid definitions staged alongside it.
     job_definitions = _job_data_registry[:]
-    _job_data_registry.clear()
     for data in job_definitions:
         logging.debug(f'Registering job: {data["func"].__name__}')
         cron_instance.register(**data)
+    del _job_data_registry[: len(job_definitions)]
 
     return cron_instance
