@@ -13,7 +13,7 @@ from redis import Redis
 
 from rq import Queue, cron, utils
 from rq.connections import get_connection_kwargs
-from rq.cron import CronJob, CronScheduler, _job_data_registry
+from rq.cron import CronJob, CronScheduler
 from rq.cron_scheduler_registry import get_keys, get_registry_key
 from rq.defaults import DEFAULT_CRON_SCHEDULER_TTL
 from rq.exceptions import SchedulerNotFound
@@ -42,7 +42,7 @@ class TestCronScheduler(RQTestCase):
         # No default self.cron instance needed here anymore, create it in tests
         self.queue_name = 'default'
         # Ensure clean global registry before each test method in this class
-        _job_data_registry.clear()
+        cron._job_data_registry.clear()
 
     def test_scheduler_tracking_attributes(self):
         """Test that CronScheduler tracks hostname, pid, and config_file"""
@@ -290,7 +290,7 @@ class TestCronScheduler(RQTestCase):
         self.assertEqual(args_job.func, div_by_zero)
 
         # Verify the global registry is cleared after loading
-        self.assertEqual(len(_job_data_registry), 0)
+        self.assertEqual(len(cron._job_data_registry), 0)
 
     def test_cron_config_path_finding_method(self):  # Renamed test
         """Test different ways to load cron configuration files using the instance method"""
@@ -304,23 +304,23 @@ class TestCronScheduler(RQTestCase):
 
         # Test 1: Loading with a direct file path (absolute path)
         scheduler = CronScheduler(connection=self.connection)
-        # _job_data_registry is cleared inside the method, no need here
+        # cron._job_data_registry is cleared inside the method, no need here
         scheduler.load_config_from_file(config_file_abs)
         self.assertEqual(len(scheduler.get_jobs()), 4, 'Failed loading with absolute path')
-        self.assertEqual(len(_job_data_registry), 0, 'Registry not cleared after absolute path load')
+        self.assertEqual(len(cron._job_data_registry), 0, 'Registry not cleared after absolute path load')
 
         # Test 2: Loading with a module path
         scheduler = CronScheduler(connection=self.connection)
         scheduler.load_config_from_file('tests.cron_config')
         self.assertEqual(len(scheduler.get_jobs()), 4, 'Failed loading with module path')
-        self.assertEqual(len(_job_data_registry), 0, 'Registry not cleared after module path load')
+        self.assertEqual(len(cron._job_data_registry), 0, 'Registry not cleared after module path load')
 
         # Test 3: Test error handling with a non-existent path
         scheduler = CronScheduler(connection=self.connection)
         with self.assertRaises(Exception):  # Expect FileNotFoundError or ImportError
             scheduler.load_config_from_file('path/does/not/exist.py')
         self.assertEqual(len(scheduler.get_jobs()), 0)  # No jobs should be loaded
-        self.assertEqual(len(_job_data_registry), 0, 'Registry not cleared after non-existent path error')
+        self.assertEqual(len(cron._job_data_registry), 0, 'Registry not cleared after non-existent path error')
 
         # Test 4: Test error handling with a valid file path but invalid content
         with tempfile.NamedTemporaryFile(suffix='.py', mode='w+', delete=False) as invalid_file:
@@ -332,7 +332,7 @@ class TestCronScheduler(RQTestCase):
                 scheduler.load_config_from_file(invalid_file_path)
 
             self.assertEqual(len(scheduler.get_jobs()), 0)  # No jobs should be loaded
-            self.assertEqual(len(_job_data_registry), 0, 'Registry not cleared after invalid content error')
+            self.assertEqual(len(cron._job_data_registry), 0, 'Registry not cleared after invalid content error')
         finally:
             os.remove(invalid_file_path)  # Clean up temp file
 
@@ -342,7 +342,7 @@ class TestCronScheduler(RQTestCase):
 
         first_scheduler = cron.create_cron(self.connection)
         self.assertEqual(len(first_scheduler.get_jobs()), 1)
-        self.assertEqual(len(_job_data_registry), 0, 'Registry not consumed by create_cron')
+        self.assertEqual(len(cron._job_data_registry), 0, 'Registry not consumed by create_cron')
 
         second_scheduler = cron.create_cron(self.connection)
         self.assertEqual(len(second_scheduler.get_jobs()), 0)
@@ -354,13 +354,13 @@ class TestCronScheduler(RQTestCase):
 
         with self.assertRaises(ValueError):
             cron.create_cron(self.connection)
-        self.assertEqual(len(_job_data_registry), 2, 'Staged jobs lost after failed create_cron')
+        self.assertEqual(len(cron._job_data_registry), 2, 'Staged jobs lost after failed create_cron')
 
         # Fixing the staged definition and retrying keeps the valid sibling too
         bad_job['interval'] = 30
         scheduler = cron.create_cron(self.connection)
         self.assertEqual(sorted(job.interval for job in scheduler.get_jobs()), [30, 60])
-        self.assertEqual(len(_job_data_registry), 0, 'Registry not consumed by create_cron')
+        self.assertEqual(len(cron._job_data_registry), 0, 'Registry not consumed by create_cron')
 
     @patch('rq.cron.time.sleep')
     @patch('rq.cron.CronScheduler.calculate_sleep_interval')
