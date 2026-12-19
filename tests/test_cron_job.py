@@ -83,6 +83,18 @@ class TestCronJob(RQTestCase):
         legacy_job = CronJob.from_dict(legacy_data)
         self.assertEqual(legacy_job.name, 'tests.fixtures.say_hello')
 
+    def test_from_dict_restores_legacy_non_positive_interval(self):
+        """Data saved before interval validation still restores for monitoring"""
+        base = {'queue_name': self.queue.name, 'func_name': 'tests.fixtures.say_hello'}
+
+        cron_job = CronJob.from_dict({**base, 'interval': 0, 'cron': '0 0 * * *'})
+        self.assertEqual(cron_job.interval, 0)
+        self.assertEqual(cron_job.cron, '0 0 * * *')
+
+        interval_job = CronJob.from_dict({**base, 'interval': -5, 'cron': None})
+        self.assertEqual(interval_job.interval, -5)
+        self.assertIsNone(interval_job.cron)
+
     def test_cron_job_with_webhooks(self):
         """CronJob stores webhooks in job_options and validates them at registration time"""
         webhooks = [Webhook('http://example.com/done', 'finished')]

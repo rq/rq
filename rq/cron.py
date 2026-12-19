@@ -88,6 +88,8 @@ class CronJob:
     ):
         if interval and cron:
             raise ValueError('Cannot specify both interval and cron parameters')
+        if interval is not None and interval <= 0:
+            raise ValueError('interval must be a positive number')
         if not interval and not cron:
             raise ValueError('Must specify either interval or cron parameter')
 
@@ -259,6 +261,17 @@ class CronJob:
         else:
             webhooks = None
 
+        # Schedulers saved before the interval check existed may hold a
+        # non-positive interval. Restoring is for monitoring, so keep the
+        # saved value instead of failing the whole restore; registering a
+        # new job still goes through the check in __init__. The placeholder
+        # only gets past that check and is replaced right after.
+        interval = data.get('interval')
+        cron = data.get('cron')
+        legacy_interval = interval if interval is not None and interval <= 0 else None
+        if legacy_interval is not None:
+            interval = None if cron else 1
+
         job = cls(
             queue_name=data['queue_name'],
             func_name=data['func_name'],
@@ -266,8 +279,8 @@ class CronJob:
             name=data.get('name', ''),
             args=args,
             kwargs=kwargs,
-            interval=data.get('interval'),
-            cron=data.get('cron'),
+            interval=interval,
+            cron=cron,
             job_timeout=data.get('job_timeout'),
             result_ttl=data.get('result_ttl', DEFAULT_RESULT_TTL),
             ttl=data.get('ttl'),
@@ -275,6 +288,9 @@ class CronJob:
             meta=meta,
             webhooks=webhooks,
         )
+
+        if legacy_interval is not None:
+            job.interval = legacy_interval
 
         # Restore timing information if present
         if data.get('latest_enqueue_time'):
@@ -736,11 +752,14 @@ def create_cron(connection: Redis) -> CronScheduler:
     """Create a CronScheduler instance with all registered jobs"""
     cron_instance = CronScheduler(connection=connection)
 
-    # Snapshot and consume the registry so a second call doesn't re-register the same jobs
+    # Snapshot the registry so a second call doesn't re-register the same jobs.
+    # Only consume the staged definitions once every job has registered, so a
+    # failure (for example a non-positive interval) leaves the whole batch in
+    # place instead of dropping the valid definitions staged alongside it.
     job_definitions = _job_data_registry[:]
-    _job_data_registry.clear()
     for data in job_definitions:
         logging.debug(f'Registering job: {data["func"].__name__}')
         cron_instance.register(**data)
+    del _job_data_registry[: len(job_definitions)]
 
     return cron_instance
