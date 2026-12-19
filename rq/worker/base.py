@@ -1057,13 +1057,8 @@ class BaseWorker:
 
     def set_shutdown_requested_date(self):
         """Sets the date on which the worker received a (warm) shutdown request"""
-        requested_at = self._shutdown_requested_date
-        assert requested_at
-        self.connection.hset(
-            self.key,
-            'shutdown_requested_date',
-            utcformat(requested_at),
-        )
+        requested_at = cast(datetime, self._shutdown_requested_date)
+        self.connection.hset(self.key, 'shutdown_requested_date', utcformat(requested_at))
 
     @property
     def shutdown_requested_date(self):
@@ -1155,8 +1150,7 @@ class BaseWorker:
     def unsubscribe(self):
         """Unsubscribe from pubsub channel"""
         if self.pubsub_thread:
-            pubsub = self.pubsub
-            assert pubsub is not None
+            pubsub = cast('PubSub', self.pubsub)
             self.log.info('Worker %s: unsubscribing from channel %s', self.name, self.pubsub_channel_name)
             pubsub.unsubscribe()
             self.pubsub_thread.stop()

@@ -8,7 +8,7 @@ import signal
 import sys
 import time
 from random import shuffle
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from redis import SSLConnection
 
@@ -219,8 +219,7 @@ class SpawnWorker(Worker):
 
     def fork_work_horse(self, job: Job, queue: Queue):
         """Spawns a work horse to perform the actual work using `os.posix_spawn()`."""
-        execution = self.execution
-        assert execution is not None
+        execution = cast('Execution', self.execution)
         os.environ['RQ_WORKER_ID'] = self.name
         os.environ['RQ_JOB_ID'] = job.id
         os.environ['RQ_EXECUTION_ID'] = execution.id

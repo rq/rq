@@ -320,8 +320,7 @@ def parse_function_args(arguments):
 
 
 def parse_schedule_in(schedule_in: str | int | float) -> datetime:
-    seconds = parse_timeout(schedule_in)
-    assert seconds is not None
+    seconds = cast(int, parse_timeout(schedule_in))
     return now() + timedelta(seconds=seconds)
 
 
