@@ -196,7 +196,7 @@ def import_attribute(name: str) -> Callable[..., Any]:
     if module is None:
         # maybe it's a builtin
         try:
-            return __builtins__[name]  # type: ignore[index]
+            return __builtins__[name]
         except KeyError:
             raise ValueError(f'Invalid attribute name: {name}')
 
@@ -414,7 +414,7 @@ def backend_class(holder, default_name, override=None) -> type:
     if override is None:
         return getattr(holder, default_name)
     elif isinstance(override, str):
-        return import_attribute(override)  # type: ignore[return-value]
+        return import_attribute(override)  # ty: ignore[invalid-explicit-return]
     else:
         return override
 
@@ -427,6 +427,14 @@ def str_to_date(date_str: bytes | str) -> datetime.datetime:
             return utcparse(date_str.decode())
         else:
             return utcparse(date_str)
+
+
+@overload
+def parse_timeout(timeout: None) -> None: ...
+
+
+@overload
+def parse_timeout(timeout: int | float | str) -> int: ...
 
 
 def parse_timeout(timeout: int | float | str | None) -> int | None:
