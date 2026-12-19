@@ -261,6 +261,17 @@ class CronJob:
         else:
             webhooks = None
 
+        # Schedulers saved before the interval check existed may hold a
+        # non-positive interval. Restoring is for monitoring, so keep the
+        # saved value instead of failing the whole restore; registering a
+        # new job still goes through the check in __init__. The placeholder
+        # only gets past that check and is replaced right after.
+        interval = data.get('interval')
+        cron = data.get('cron')
+        legacy_interval = interval if interval is not None and interval <= 0 else None
+        if legacy_interval is not None:
+            interval = None if cron else 1
+
         job = cls(
             queue_name=data['queue_name'],
             func_name=data['func_name'],
@@ -268,8 +279,8 @@ class CronJob:
             name=data.get('name', ''),
             args=args,
             kwargs=kwargs,
-            interval=data.get('interval'),
-            cron=data.get('cron'),
+            interval=interval,
+            cron=cron,
             job_timeout=data.get('job_timeout'),
             result_ttl=data.get('result_ttl', DEFAULT_RESULT_TTL),
             ttl=data.get('ttl'),
@@ -277,6 +288,9 @@ class CronJob:
             meta=meta,
             webhooks=webhooks,
         )
+
+        if legacy_interval is not None:
+            job.interval = legacy_interval
 
         # Restore timing information if present
         if data.get('latest_enqueue_time'):
