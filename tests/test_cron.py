@@ -347,6 +347,21 @@ class TestCronScheduler(RQTestCase):
         second_scheduler = cron.create_cron(self.connection)
         self.assertEqual(len(second_scheduler.get_jobs()), 0)
 
+    def test_create_cron_keeps_staged_jobs_when_registration_fails(self):
+        """A failed create_cron leaves the staged batch in place for a retry"""
+        cron.register(say_hello, queue_name=self.queue_name, interval=60)
+        bad_job = cron.register(do_nothing, queue_name=self.queue_name, interval=-5)
+
+        with self.assertRaises(ValueError):
+            cron.create_cron(self.connection)
+        self.assertEqual(len(_job_data_registry), 2, 'Staged jobs lost after failed create_cron')
+
+        # Fixing the staged definition and retrying keeps the valid sibling too
+        bad_job['interval'] = 30
+        scheduler = cron.create_cron(self.connection)
+        self.assertEqual(sorted(job.interval for job in scheduler.get_jobs()), [30, 60])
+        self.assertEqual(len(_job_data_registry), 0, 'Registry not consumed by create_cron')
+
     @patch('rq.cron.time.sleep')
     @patch('rq.cron.CronScheduler.calculate_sleep_interval')
     @patch('rq.cron.CronScheduler.enqueue_jobs')
