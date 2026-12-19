@@ -88,6 +88,8 @@ class CronJob:
     ):
         if interval and cron:
             raise ValueError('Cannot specify both interval and cron parameters')
+        if interval is not None and interval <= 0:
+            raise ValueError('interval must be a positive number')
         if not interval and not cron:
             raise ValueError('Must specify either interval or cron parameter')
 
