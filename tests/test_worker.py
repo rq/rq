@@ -29,7 +29,7 @@ from rq.suspension import resume, suspend
 from rq.utils import as_text, now
 from rq.version import VERSION
 from rq.worker import HerokuWorker, RandomWorker, RoundRobinWorker, WorkerStatus
-from tests import RQTestCase, find_empty_redis_database, min_redis_version, slow
+from tests import RQTestCase, find_empty_redis_database, slow
 from tests.fixtures import (
     CustomJob,
     access_self,
@@ -58,6 +58,55 @@ class CustomQueue(Queue):
 
 
 class TestWorker(RQTestCase):
+    def test_install_signal_handlers_registers_sigbreak_on_windows(self):
+        """On Windows, SIGBREAK (CTRL_BREAK_EVENT) triggers a warm shutdown like SIGINT/SIGTERM."""
+        w = Worker('foo', connection=self.connection)
+        # 21 is the value of signal.SIGBREAK on Windows
+        with mock.patch.object(signal, 'SIGBREAK', 21, create=True):
+            with mock.patch('rq.worker.base.signal.signal') as mock_signal:
+                w._install_signal_handlers()
+        self.assertEqual(
+            mock_signal.call_args_list,
+            [
+                mock.call(signal.SIGINT, w.request_stop),
+                mock.call(signal.SIGTERM, w.request_stop),
+                mock.call(21, w.request_stop),
+            ],
+        )
+
+    def test_install_signal_handlers_without_sigbreak(self):
+        """On platforms without SIGBREAK only SIGINT and SIGTERM are registered."""
+        w = Worker('foo', connection=self.connection)
+        sigbreak = getattr(signal, 'SIGBREAK', None)
+        if sigbreak is not None:
+            delattr(signal, 'SIGBREAK')
+        try:
+            with mock.patch('rq.worker.base.signal.signal') as mock_signal:
+                w._install_signal_handlers()
+        finally:
+            if sigbreak is not None:
+                signal.SIGBREAK = sigbreak
+        self.assertEqual(
+            mock_signal.call_args_list,
+            [mock.call(signal.SIGINT, w.request_stop), mock.call(signal.SIGTERM, w.request_stop)],
+        )
+
+    def test_request_stop_rearms_sigbreak_to_force_stop(self):
+        """A second CTRL_BREAK_EVENT escalates to a force stop, like a second SIGINT/SIGTERM."""
+        w = Worker('foo', connection=self.connection)
+        with mock.patch.object(signal, 'SIGBREAK', 21, create=True):
+            with mock.patch('rq.worker.base.signal.signal') as mock_signal:
+                with mock.patch.object(w, 'handle_warm_shutdown_request'), mock.patch.object(w, '_shutdown'):
+                    w.request_stop(21, None)
+        self.assertEqual(
+            mock_signal.call_args_list,
+            [
+                mock.call(signal.SIGINT, w.request_force_stop),
+                mock.call(signal.SIGTERM, w.request_force_stop),
+                mock.call(21, w.request_force_stop),
+            ],
+        )
+
     def test_create_worker(self):
         """Worker creation using various inputs."""
 
@@ -188,7 +237,6 @@ class TestWorker(RQTestCase):
         mock_client_setname.assert_called_once_with(w.name)
         self.assertEqual(w.ip_address, 'unknown')
 
-    @min_redis_version((6, 2, 0))
     def test_create_worker_reads_own_address_with_client_info(self):
         """Worker creation asks for its own connection instead of listing every client."""
         q = Queue('foo', connection=self.connection)
@@ -1159,7 +1207,6 @@ class TestWorker(RQTestCase):
         self.assertEqual(job.worker_name, worker.name)
         self.assertEqual(self.connection.ttl(job.key), -1)
 
-    @min_redis_version((6, 2, 0))
     def test_prepare_job_execution_removes_key_from_intermediate_queue(self):
         """Prepare job execution removes job from intermediate queue."""
         queue = Queue(connection=self.connection)
@@ -1172,7 +1219,6 @@ class TestWorker(RQTestCase):
         self.assertIsNone(self.connection.lpos(queue.intermediate_queue_key, job.id))
         self.assertEqual(queue.count, 0)
 
-    @min_redis_version((6, 2, 0))
     def test_work_removes_key_from_intermediate_queue(self):
         """Worker removes job from intermediate queue."""
         queue = Queue(connection=self.connection)

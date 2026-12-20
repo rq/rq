@@ -1,4 +1,12 @@
-### RQ 3.0.1 (Unreleased)
+### RQ 3.1 (2026-12-10)
+
+* RQ now requires Redis 6.2 or later, or Valkey 7.2 or later. Thanks @selwin!
+* Failure results now expire after one year by default when `failure_ttl` is omitted. Thanks @selwin!
+* `StartedJobRegistry.cleanup()` now takes a per-queue lock to prevent concurrent cleanups from retrying or failing the same abandoned job twice. Thanks @selwin!
+* On Windows, `SimpleWorker` now shuts down gracefully when its parent sends `CTRL_BREAK_EVENT`. Thanks @anish-yen!
+* The docs now show how to pass a Redis connection to `cancel_job()` and clarify that `rq worker-pool` starts one worker by default. Thanks @JuanFKurucz and @PRIMITIFA!
+
+### RQ 3.0.1 (2026-11-28)
 
 * Workers now fall back to `CLIENT LIST` when redis-py cannot parse a `CLIENT INFO` response. Thanks @anish-yen!
 * Execution heartbeats now restore expired execution records, and `Job.delete()` works even when execution records are missing or incomplete. Thanks @swarnakumar!
@@ -9,6 +17,7 @@
 * `RQ_KEY_PREFIX` now accepts `/` in prefixes like `myapp/rq`. Thanks @paltman!
 * The Docker release workflow now pushes GitHub-hosted worker images to `ghcr.io/rq/rq/worker`. Thanks @selwin!
 * Fixed typos in the documentation and docstrings. Thanks @sarankumar1325!
+* Documented how to run RQ on Valkey and Dragonfly. Thanks @ishanjainn!
 * Ensure jobs that are rate limited in the same second are enqueued in the right order. Thanks @anish-yen!
 * Fixed Redis connection leak in `get_unique_enqueue_script()`. Thanks @ericdelorefice!
 

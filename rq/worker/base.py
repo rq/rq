@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 from random import shuffle
 from types import FrameType, TracebackType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 if TYPE_CHECKING:
@@ -53,7 +53,7 @@ from ..results import Result
 from ..scheduler import RQScheduler
 from ..serializers import Serializer, resolve_serializer
 from ..suspension import is_suspended
-from ..timeouts import JobTimeoutException, get_default_death_penalty_class
+from ..timeouts import BaseDeathPenalty, JobTimeoutException, get_default_death_penalty_class
 from ..utils import (
     as_text,
     compact,
@@ -117,9 +117,9 @@ class WorkerStatus(str, Enum):
 class BaseWorker:
     redis_worker_namespace_prefix = RQ_KEY_PREFIX + ':worker:'
     redis_workers_keys = worker_registration.REDIS_WORKER_KEYS
-    death_penalty_class = get_default_death_penalty_class()
-    queue_class = Queue
-    job_class = Job
+    death_penalty_class: type[BaseDeathPenalty] = get_default_death_penalty_class()
+    queue_class: type[Queue] = Queue
+    job_class: type[Job] = Job
 
     # `log_result_lifespan` controls whether "Result is kept for XXX seconds"
     # messages are logged after every job, by default they are.
@@ -260,8 +260,8 @@ class BaseWorker:
         try:
             self.ip_address = str(connection.client_info()['addr'])
         except (redis.exceptions.ResponseError, KeyError):
-            # CLIENT INFO needs Redis 6.2, and redis-py < 6.3 fails to parse replies that omit
-            # integer fields (seen with Redis Enterprise). CLIENT LIST works in both cases.
+            # redis-py < 6.3 fails to parse CLIENT INFO replies that omit integer fields
+            # (seen with Redis Enterprise). CLIENT LIST still works there.
             self.ip_address = self._ip_address_from_client_list(connection)
 
     def _ip_address_from_client_list(self, connection: Redis) -> str:
@@ -552,6 +552,8 @@ class BaseWorker:
 
         signal.signal(signal.SIGINT, self.request_force_stop)
         signal.signal(signal.SIGTERM, self.request_force_stop)
+        if hasattr(signal, 'SIGBREAK'):
+            signal.signal(signal.SIGBREAK, self.request_force_stop)
 
         self.handle_warm_shutdown_request()
         self._shutdown()
@@ -568,8 +570,7 @@ class BaseWorker:
                 'Worker %s: stopping after current horse is finished. Press Ctrl+C again for a cold shutdown.',
                 self.name,
             )
-            if self.scheduler:
-                self.stop_scheduler()
+            self.stop_scheduler()
         else:
             raise StopRequested()
 
@@ -587,7 +588,8 @@ class BaseWorker:
         # One is sent by the pool when it calls `pool.stop_worker()` and another is sent by the OS
         # when user hits Ctrl+C. In this case if we receive the second signal within 1 second,
         # we ignore it.
-        if (now() - self._shutdown_requested_date) < timedelta(seconds=1):  # type: ignore
+        requested_at = self._shutdown_requested_date
+        if requested_at and (now() - requested_at) < timedelta(seconds=1):
             self.log.debug('Worker %s: shutdown signal ignored, received twice in less than 1 second', self.name)
             return
 
@@ -601,9 +603,16 @@ class BaseWorker:
         raise SystemExit()
 
     def _install_signal_handlers(self):
-        """Installs signal handlers for handling SIGINT and SIGTERM gracefully."""
+        """Installs signal handlers for handling SIGINT and SIGTERM gracefully.
+
+        On Windows, SIGBREAK (CTRL_BREAK_EVENT) is registered as well: processes
+        started with CREATE_NEW_PROCESS_GROUP do not receive Ctrl+C, so task
+        runners use CTRL_BREAK_EVENT to stop them.
+        """
         signal.signal(signal.SIGINT, self.request_stop)
         signal.signal(signal.SIGTERM, self.request_stop)
+        if hasattr(signal, 'SIGBREAK'):
+            signal.signal(signal.SIGBREAK, self.request_stop)
 
     def execute_job(self, job: Job, queue: Queue):
         """To be implemented by subclasses."""
@@ -1047,7 +1056,8 @@ class BaseWorker:
 
     def set_shutdown_requested_date(self):
         """Sets the date on which the worker received a (warm) shutdown request"""
-        self.connection.hset(self.key, 'shutdown_requested_date', utcformat(self._shutdown_requested_date))
+        requested_at = cast(datetime, self._shutdown_requested_date)
+        self.connection.hset(self.key, 'shutdown_requested_date', utcformat(requested_at))
 
     @property
     def shutdown_requested_date(self):
@@ -1138,7 +1148,7 @@ class BaseWorker:
 
     def unsubscribe(self):
         """Unsubscribe from pubsub channel"""
-        if self.pubsub_thread:
+        if self.pubsub and self.pubsub_thread:
             self.log.info('Worker %s: unsubscribing from channel %s', self.name, self.pubsub_channel_name)
             self.pubsub.unsubscribe()
             self.pubsub_thread.stop()
@@ -1282,23 +1292,19 @@ class BaseWorker:
 
     def teardown(self):
         if not self.is_horse:
-            if self.scheduler:
-                self.stop_scheduler()
+            self.stop_scheduler()
             self.register_death()
             self.unsubscribe()
 
     def stop_scheduler(self):
-        """Ensure scheduler process is stopped
-        Will send the kill signal to scheduler process,
-        if there's an OSError, just passes and `join()`'s the scheduler process,
-        waiting for the process to finish.
-        """
-        if self.scheduler._process and self.scheduler._process.pid:
+        """Terminate the scheduler process, if running, and wait for it to exit."""
+        process = self.scheduler._process if self.scheduler else None
+        if process and process.pid:
             try:
-                os.kill(self.scheduler._process.pid, signal.SIGTERM)
+                os.kill(process.pid, signal.SIGTERM)
             except OSError:
                 pass
-            self.scheduler._process.join()
+            process.join()
 
     def increment_failed_job_count(self, pipeline: Pipeline | None = None):
         """Used to keep the worker stats up to date in Redis.
@@ -1698,7 +1704,7 @@ class BaseWorker:
         try:
             # The fork/spawn child boundary: the execution re-enters the child via
             # fork memory copy or the SpawnWorker re-fetch.
-            self.perform_job(job, queue, self.execution)  # type: ignore[arg-type]
+            self.perform_job(job, queue, cast(Execution, self.execution))
         except:  # noqa
             os._exit(1)
         os._exit(0)

@@ -8,7 +8,7 @@ asynchronously in a worker (background) process.  Any Python function can be
 invoked asynchronously, by simply pushing a reference to the function and its
 arguments onto a queue.  This is called _enqueueing_.
 
-RQ supports Redis >= 5 and Valkey >= 7.2.
+RQ supports Redis >= 6.2 and Valkey >= 7.2.
 
 
 ## Enqueueing Jobs
