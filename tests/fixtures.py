@@ -20,6 +20,7 @@ from rq.command import send_kill_horse_command, send_shutdown_command
 from rq.connections import get_connection_kwargs
 from rq.defaults import DEFAULT_JOB_MONITORING_INTERVAL
 from rq.job import Job
+from rq.results import Result
 from rq.suspension import resume
 from rq.timeouts import UnixSignalDeathPenalty
 from rq.worker import HerokuWorker, SpawnWorker, Worker
@@ -134,7 +135,7 @@ def some_calculation(x, y, z=1):
     return x * y / z
 
 
-def rpush(key, value, connection_kwargs: dict, append_worker_name=False, sleep=0):
+def rpush(key, value, connection_kwargs: dict, append_worker_name=False, sleep=0, *, wait_for_job=None):
     """Push a value into a list in Redis. Useful for detecting the order in
     which jobs were executed."""
     if sleep:
@@ -142,6 +143,13 @@ def rpush(key, value, connection_kwargs: dict, append_worker_name=False, sleep=0
     if append_worker_name:
         value += ':' + get_current_job().worker_name
     redis = Redis(**connection_kwargs)
+    if wait_for_job is not None:
+        job = Job.fetch(wait_for_job, connection=redis)
+        result = job.latest_result(timeout=10)
+        if result is None:
+            raise TimeoutError(f'Timed out waiting for job {wait_for_job}')
+        if result.type != Result.Type.SUCCESSFUL:
+            raise RuntimeError(f'Job {wait_for_job} did not succeed')
     redis.rpush(key, value)
 
 
