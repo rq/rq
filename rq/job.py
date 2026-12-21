@@ -232,6 +232,7 @@ class Job:
         self.number_of_retries: int | None = None
         self.retry_intervals: list[int] | None = None
         self.redis_server_version: tuple[int, int, int] | None = None
+        self._claimed_in_intermediate_queue = False
         self.last_heartbeat: datetime | None = None
         self.allow_dependency_failures: bool | None = None
         self.enqueue_at_front: bool | None = None
