@@ -87,6 +87,9 @@ class CronJob:
     ):
         if interval and cron:
             raise ValueError('Cannot specify both interval and cron parameters')
+        # Keep older schedules readable via from_dict(), which restores no callable.
+        if func is not None and interval is not None and interval <= 0:
+            raise ValueError('interval must be positive')
         if not interval and not cron:
             raise ValueError('Must specify either interval or cron parameter')
 
