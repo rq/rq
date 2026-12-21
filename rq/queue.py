@@ -1282,6 +1282,8 @@ class Queue:
             pipe.execute()
         # If we do not depend on an unfinished job, enqueue the job.
         if job.get_status(refresh=False) != JobStatus.DEFERRED:
+            # Dependency(enqueue_at_front=True) applies even when the dependencies are already met
+            at_front = at_front or bool(job.enqueue_at_front)
             if job.has_rate_limit:
                 return self._enqueue_rate_limited_job(job, pipeline=pipeline, at_front=at_front)
             return self._enqueue_job(job, pipeline=pipeline, at_front=at_front, unique=unique)

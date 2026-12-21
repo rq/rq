@@ -16,9 +16,10 @@ from rq import Queue, cron, utils
 from rq.connections import get_connection_kwargs
 from rq.cron import CronJob, CronScheduler, _job_data_registry
 from rq.cron_scheduler_registry import get_keys, get_registry_key
-from rq.defaults import DEFAULT_CRON_SCHEDULER_TTL
+from rq.defaults import DEFAULT_CRON_SCHEDULER_TTL, DEFAULT_RESULT_TTL
 from rq.exceptions import DuplicateSchedulerError, SchedulerNotFound
 from rq.webhook import Webhook
+from rq.worker import SimpleWorker
 from tests import RQTestCase, system_timezone
 from tests.fixtures import div_by_zero, do_nothing, say_hello
 
@@ -251,6 +252,20 @@ class TestCronScheduler(RQTestCase):
         jobs = Queue(self.queue_name, connection=self.connection).get_jobs()
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0].webhooks, webhooks)
+
+    def test_config_file_job_uses_worker_result_ttl(self):
+        """A cron job registered without result_ttl gets the default result TTL of the worker"""
+        scheduler = CronScheduler(connection=self.connection)
+        scheduler.load_config_from_file('tests/cron_config.py')
+        cron_job = next(job for job in scheduler.get_jobs() if job.func == do_nothing)
+
+        for worker_options, expected_ttl in (({'default_result_ttl': 50}, 50), ({}, DEFAULT_RESULT_TTL)):
+            with self.subTest(worker_options=worker_options):
+                job = cron_job.enqueue(self.connection)
+                SimpleWorker([job.origin], connection=self.connection, **worker_options).work(burst=True)
+                ttl = self.connection.ttl(job.key)
+                self.assertLessEqual(ttl, expected_ttl)
+                self.assertGreater(ttl, expected_ttl - 10)
 
     def test_load_config_from_file_method(self):  # Renamed test
         """Test loading cron configuration using the instance method"""
