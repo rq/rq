@@ -57,7 +57,7 @@ from rq.worker_pool import WorkerPool
 @click.option('--max-idle-time', type=int, default=None, help='Maximum seconds to stay alive without jobs to execute')
 @click.option('--with-scheduler', '-s', is_flag=True, help='Run worker with scheduler')
 @click.option(
-    '--dequeue-strategy', '-ds', default='default', help='Sets a custom stratey to dequeue from multiple queues'
+    '--dequeue-strategy', '-ds', default='default', help='Sets a custom strategy to dequeue from multiple queues'
 )
 @click.argument('queues', nargs=-1)
 @pass_cli_config
