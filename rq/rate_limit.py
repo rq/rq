@@ -107,6 +107,19 @@ return 0
 """
 
 
+def redis_key_segment(key: str) -> str:
+    """Encode a rate limit key for use as one segment of a Redis key.
+
+    A key names three Redis keys, ``rq:rl:{key}``, ``rq:rl:{key}:allowed`` and
+    ``rq:rl:{key}:rate_limited``. A colon inside the key would let one limit name another
+    limit's key: ``reports`` and ``reports:allowed`` would both address
+    ``rq:rl:reports:allowed``, one as a sorted set and one as a config hash. Encoding the
+    colon keeps the three keys of one limit distinct from every other limit's keys. Keys
+    without a colon or a percent sign keep the exact names they had before.
+    """
+    return key.replace('%', '%25').replace(':', '%3A')
+
+
 class RateLimitRegistry:
     """Manages the allowed and rate_limited sorted sets for a rate limit key.
 
@@ -114,6 +127,9 @@ class RateLimitRegistry:
     - rq:rl:{key} — a hash storing config (e.g., concurrency)
     - rq:rl:{key}:allowed — sorted set of job IDs the limiter has let through
     - rq:rl:{key}:rate_limited — sorted set of job IDs the limiter is holding back
+
+    ``{key}`` is the key with ``:`` and ``%`` percent-encoded, so that two different keys
+    never address the same Redis key.
     """
 
     rl_keys_key = RQ_KEY_PREFIX + ':rl-keys'
@@ -151,15 +167,15 @@ class RateLimitRegistry:
 
     @property
     def config_key(self) -> str:
-        return f'{RQ_KEY_PREFIX}:rl:{self.key}'
+        return f'{RQ_KEY_PREFIX}:rl:{redis_key_segment(self.key)}'
 
     @property
     def allowed_key(self) -> str:
-        return f'{RQ_KEY_PREFIX}:rl:{self.key}:allowed'
+        return f'{RQ_KEY_PREFIX}:rl:{redis_key_segment(self.key)}:allowed'
 
     @property
     def rate_limited_key(self) -> str:
-        return f'{RQ_KEY_PREFIX}:rl:{self.key}:rate_limited'
+        return f'{RQ_KEY_PREFIX}:rl:{redis_key_segment(self.key)}:rate_limited'
 
     def get_allowed_job_ids(self) -> list[str]:
         """Returns job IDs in the allowed set, ordered by timestamp."""

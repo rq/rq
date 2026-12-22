@@ -41,6 +41,22 @@ class TestRateLimit(RQTestCase):
         with self.assertRaises(ValueError):
             RateLimit(key='test', concurrency=1.5)
 
+    def test_distinct_keys_never_share_a_redis_key(self):
+        """A key ending in a reserved suffix cannot address another limit's keys."""
+        registry = RateLimitRegistry(key='reports', connection=mock.Mock())
+        suffixed = RateLimitRegistry(key='reports:allowed', connection=mock.Mock())
+        self.assertEqual(registry.allowed_key, 'rq:rl:reports:allowed')
+        self.assertEqual(suffixed.config_key, 'rq:rl:reports%3Aallowed')
+        base_keys = {registry.config_key, registry.allowed_key, registry.rate_limited_key}
+        other_keys = {suffixed.config_key, suffixed.allowed_key, suffixed.rate_limited_key}
+        self.assertEqual(base_keys & other_keys, set())
+
+    def test_literal_percent_does_not_collide_with_the_encoding(self):
+        """A literal percent sign is encoded too, so it cannot imitate a colon."""
+        literal = RateLimitRegistry(key='a%3Ab', connection=mock.Mock())
+        colon = RateLimitRegistry(key='a:b', connection=mock.Mock())
+        self.assertNotEqual(literal.config_key, colon.config_key)
+
 
 class TestRateLimitJob(RQTestCase):
     """Test rate limit fields on Job."""
