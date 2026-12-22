@@ -781,6 +781,7 @@ class TestRateLimitEnqueue(RQTestCase):
         plain_job = self.queue.enqueue(say_hello)
         requeued_job = failed_job.requeue()
         self.assertEqual(requeued_job.get_status(refresh=False), JobStatus.RATE_LIMITED)
+        self.assertEqual(self.connection.ttl(requeued_job.key), -1)
         self.assertEqual(self.queue.job_ids, [blocking_job.id, plain_job.id])
         self.assertEqual(registry.get_allowed_job_ids(), [blocking_job.id])
         self.assertEqual(registry.get_rate_limited_job_ids(), [failed_job.id])
