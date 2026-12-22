@@ -114,3 +114,23 @@ class TestEnqueueJobUnique(RQTestCase):
         scheduled_time = datetime.now(timezone.utc) + timedelta(hours=1)
         with self.assertRaises(ValueError):
             queue.schedule_job(job, scheduled_time, unique=True)
+
+    def test_duplicate_does_not_register_another_queue(self):
+        first = Queue('first', connection=self.connection)
+        second = Queue('second', connection=self.connection)
+        first.enqueue(say_hello, job_id='shared-id', unique=True)
+
+        with self.assertRaises(DuplicateJobError):
+            second.enqueue(say_hello, job_id='shared-id', unique=True)
+
+        self.assertEqual(first.job_ids, ['shared-id'])
+        self.assertEqual(second.job_ids, [])
+        self.assertEqual(Queue.all(connection=self.connection), [first])
+
+    def test_unique_enqueue_registers_queue_without_executing_caller_pipeline(self):
+        queue = Queue('first', connection=self.connection)
+        job = queue.create_job(say_hello, job_id='pipelined-id')
+        with self.connection.pipeline() as pipe:
+            queue.enqueue_job(job, unique=True, pipeline=pipe)
+            self.assertEqual(queue.job_ids, [job.id])
+            self.assertEqual(Queue.all(connection=self.connection), [queue])
