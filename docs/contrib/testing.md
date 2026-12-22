@@ -10,11 +10,17 @@ The tests need a Redis server (6.2 or newer), or a compatible Valkey server (7.2
 running on `localhost:6379`.
 Use a dedicated test server: the suite selects an empty database and flushes it before and after tests.
 
-Install [Hatch](https://hatch.pypa.io/latest/install/) to use the test environment configured in `pyproject.toml`:
+Install [Hatch](https://hatch.pypa.io/latest/install/) to use the test environment configured in `pyproject.toml`.
+Use an isolated installation method from its installation guide, or install it in a virtual environment.
+For example, in a POSIX shell:
 
 ```sh
+python -m venv .venv
+. .venv/bin/activate
 python -m pip install hatch
 ```
+
+Keep this virtual environment activated for the Hatch commands below.
 
 Hatch installs RQ and the test dependencies in an isolated environment. To run the suite with coverage, as CI does:
 
