@@ -666,6 +666,28 @@ class TestQueue(RQTestCase):
         self.assertEqual(0, queue.get_job_position(job_second.id))
         self.assertEqual(1, queue.get_job_position(job_first.id))
 
+    def test_enqueue_at_with_ttl(self):
+        """A scheduled job's ttl starts when the scheduler enqueues it, so the job can't expire while scheduled"""
+        queue = Queue(connection=self.connection)
+        scheduler = RQScheduler([queue], connection=self.connection)
+        scheduler.acquire_locks()
+
+        job = queue.enqueue_at(datetime(2019, 1, 1, tzinfo=timezone.utc), say_hello, ttl=10)
+        self.assertEqual(self.connection.ttl(job.key), -1)
+
+        scheduler.enqueue_scheduled_jobs()
+        self.assertEqual(queue.job_ids, [job.id])
+        self.assertTrue(0 < self.connection.ttl(job.key) <= 10)
+
+    def test_enqueue_at_clears_existing_expiry(self):
+        """Scheduling a job with a reused id clears the expiry left on its key"""
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(say_hello, job_id='reused')
+        self.connection.expire(job.key, 5)
+
+        job = queue.enqueue_at(datetime(2019, 1, 1, tzinfo=timezone.utc), say_hello, job_id='reused', ttl=100)
+        self.assertEqual(self.connection.ttl(job.key), -1)
+
     def test_enqueue_in(self):
         """queue.enqueue_in() schedules job correctly"""
         queue = Queue(connection=self.connection)
