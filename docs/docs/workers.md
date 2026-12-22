@@ -388,7 +388,8 @@ This provides fair scheduling across queues rather than strict priority ordering
 
 Usage:
 ```python
-from rq import RoundRobinWorker, Queue
+from rq import Queue
+from rq.worker import RoundRobinWorker
 
 queues = [Queue('q1'), Queue('q2'), Queue('q3')]
 worker = RoundRobinWorker(queues)
@@ -406,7 +407,8 @@ This can be useful for load balancing across queues.
 
 Usage:
 ```python
-from rq import RandomWorker, Queue
+from rq import Queue
+from rq.worker import RandomWorker
 
 queues = [Queue('q1'), Queue('q2'), Queue('q3')]
 worker = RandomWorker(queues)
