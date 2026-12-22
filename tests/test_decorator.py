@@ -261,6 +261,33 @@ class TestDecorator(RQTestCase):
         custom_queue_class_job.enqueue(1, 2)
         self.assertEqual(CustomQueue.enqueue_call.call_count, 1)
 
+    def test_decorator_subclass_queue_class(self):
+        """Ensure that a queue class set on a job decorator subclass is used unless one is passed in"""
+
+        class SubclassQueue(Queue):
+            enqueue_call = mock.MagicMock()
+
+        class ArgumentQueue(Queue):
+            enqueue_call = mock.MagicMock()
+
+        class custom_job(job):
+            queue_class = SubclassQueue
+
+        @custom_job(queue='default', connection=self.connection)
+        def subclass_queue_job():
+            pass
+
+        subclass_queue_job.enqueue()
+        SubclassQueue.enqueue_call.assert_called_once()
+
+        @custom_job(queue='default', connection=self.connection, queue_class=ArgumentQueue)
+        def argument_queue_job():
+            pass
+
+        argument_queue_job.enqueue()
+        ArgumentQueue.enqueue_call.assert_called_once()
+        SubclassQueue.enqueue_call.assert_called_once()
+
     def test_decorate_custom_queue(self):
         """Ensure that a custom queue instance can be passed to the job decorator"""
 
