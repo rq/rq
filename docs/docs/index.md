@@ -254,6 +254,14 @@ Redis database. A key has one concurrency setting, so every producer using that
 key must use the same `concurrency` value. If they differ, the key can admit as
 many jobs as the largest value.
 
+A key must not end in `:allowed` or `:rate_limited`. RQ keeps a limit's own
+bookkeeping at `rq:rl:{key}:allowed` and `rq:rl:{key}:rate_limited`, so a key with
+one of those suffixes would address the keys of another limit and the two would
+overwrite each other's state. `RateLimit` raises `ValueError` for such a key; a
+colon anywhere else in the key is fine. If you already use a key like
+`reports:allowed`, rename it before upgrading and let the jobs already queued
+under the old key finish first, since a renamed limit starts with an empty budget.
+
 Rate limits also apply when scheduled jobs become due and when job dependencies
 are satisfied. An immediate retry or repeat keeps its slot; a scheduled one
 releases it and re-acquires one when due. Completion, failure, cancellation or
