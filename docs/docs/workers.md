@@ -388,10 +388,12 @@ This provides fair scheduling across queues rather than strict priority ordering
 
 Usage:
 ```python
+from redis import Redis
 from rq import Queue
 from rq.worker import RoundRobinWorker
 
-queues = [Queue('q1'), Queue('q2'), Queue('q3')]
+redis = Redis()
+queues = [Queue(name, connection=redis) for name in ('q1', 'q2', 'q3')]
 worker = RoundRobinWorker(queues)
 worker.work()
 ```
@@ -407,10 +409,12 @@ This can be useful for load balancing across queues.
 
 Usage:
 ```python
+from redis import Redis
 from rq import Queue
 from rq.worker import RandomWorker
 
-queues = [Queue('q1'), Queue('q2'), Queue('q3')]
+redis = Redis()
+queues = [Queue(name, connection=redis) for name in ('q1', 'q2', 'q3')]
 worker = RandomWorker(queues)
 worker.work()
 ```
