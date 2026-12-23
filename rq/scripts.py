@@ -12,6 +12,7 @@ logger = logging.getLogger('rq.scripts')
 UNIQUE_ENQUEUE_SCRIPT = """
     -- KEYS[1] = job key (rq:job:{job_id})
     -- KEYS[2] = queue key (rq:queue:{queue_name})
+    -- KEYS[3] = optional queue registry key (rq:queues)
     -- ARGV[1] = job_id
     -- ARGV[2] = push direction ("L", "R", or "N" for no push)
     -- ARGV[3] = TTL in seconds (-1 for no TTL)
@@ -20,6 +21,10 @@ UNIQUE_ENQUEUE_SCRIPT = """
     -- Check if job hash already exists
     if redis.call("EXISTS", KEYS[1]) == 1 then
         return 0  -- Duplicate, reject
+    end
+
+    if KEYS[3] then
+        redis.call("SADD", KEYS[3], KEYS[2])
     end
 
     -- Save job hash
@@ -49,7 +54,7 @@ def get_unique_enqueue_script(connection):
     return connection.register_script(UNIQUE_ENQUEUE_SCRIPT)
 
 
-def save_unique_job(connection, queue_key, job, enqueue=True, at_front=False):
+def save_unique_job(connection, queue_key, job, enqueue=True, at_front=False, queues_key=None):
     """Atomically check uniqueness, save job, and optionally push to queue using Lua script.
 
     Args:
@@ -59,6 +64,7 @@ def save_unique_job(connection, queue_key, job, enqueue=True, at_front=False):
         enqueue (bool): Whether to push job ID to the queue. Defaults to True.
             Set to False for sync jobs that don't need to be queued.
         at_front (bool): Whether to push to front of queue
+        queues_key (str): If provided, register the queue only for an accepted job.
 
     Returns:
         bool: True if job was enqueued, False if duplicate exists
@@ -81,9 +87,11 @@ def save_unique_job(connection, queue_key, job, enqueue=True, at_front=False):
     else:
         push_direction = 'R'
 
-    # Execute the Lua script
+    keys = [job.key, queue_key]
+    if queues_key is not None:
+        keys.append(queues_key)
     result = script(
-        keys=[job.key, queue_key],
+        keys=keys,
         args=[job.id, push_direction, ttl] + hset_args,
     )
 
