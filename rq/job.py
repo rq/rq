@@ -389,7 +389,7 @@ class Job:
         if retry is not None:
             job.retries_left = retry.max
             job.enqueue_at_front_on_retry = retry.enqueue_at_front
-            job.retry_intervals = retry.intervals
+            job.retry_intervals = retry.intervals[: retry.max]
 
         # Process job dependencies
         if depends_on is not None:

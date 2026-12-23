@@ -1,6 +1,9 @@
 import time
 from datetime import datetime, timedelta, timezone
 
+import pytest
+from redis import Redis
+
 from rq import Queue
 from rq.executions import prepare_execution
 from rq.job import Job, JobStatus, Retry
@@ -14,6 +17,20 @@ from tests.fixtures import div_by_zero, say_hello
 
 def return_retry(max: int = 1, interval: int = 0, enqueue_at_front: bool = False):
     return Retry(max=max, interval=interval, enqueue_at_front=enqueue_at_front)
+
+
+@pytest.mark.parametrize('maximum', [1, 2])
+def test_short_retry_schedule_uses_first_intervals(maximum):
+    connection = Redis()
+    retry = Retry(max=maximum, interval=[10, 60, 120])
+    jobs = [
+        Job.create(say_hello, retry=retry, connection=connection),
+        Queue(connection=connection).create_job(say_hello, retry=retry),
+    ]
+    for job in jobs:
+        for count in range(maximum):
+            job.retries_left = maximum - count
+            assert job.get_retry_interval() == Retry.get_interval(count, retry.intervals)
 
 
 class TestRetry(RQTestCase):
