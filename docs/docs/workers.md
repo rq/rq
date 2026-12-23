@@ -144,7 +144,7 @@ from redis import Redis
 from rq import Queue, Worker
 
 redis = Redis()
-queue = Queue('queue_name')
+queue = Queue('queue_name', connection=redis)
 
 # Start a worker with a custom name
 worker = Worker([queue], connection=redis, name='foo')
@@ -167,14 +167,14 @@ redis = Redis()
 workers = Worker.all(connection=redis)
 
 # Returns all workers in this queue (new in version 0.10.0)
-queue = Queue('queue_name')
+queue = Queue('queue_name', connection=redis)
 workers = Worker.all(queue=queue)
 worker = workers[0]
 print(worker.name)
 
-print('Successful jobs: ' + worker.successful_job_count)
-print('Failed jobs: ' + worker.failed_job_count)
-print('Total working time: '+ worker.total_working_time)  # In seconds
+print('Successful jobs:', worker.successful_job_count)
+print('Failed jobs:', worker.failed_job_count)
+print('Total working time:', worker.total_working_time)  # In seconds
 ```
 
 `worker` also have the following properties:
@@ -195,7 +195,7 @@ If you only want to know the number of workers for monitoring purposes,
 
 ```python
 from redis import Redis
-from rq import Worker
+from rq import Queue, Worker
 
 redis = Redis()
 
@@ -216,20 +216,22 @@ When creating a worker, you can pass in a custom serializer that will be used wh
 To process jobs that were enqueued with the JSON serializer, pass either the `'json'` shorthand or the `JSONSerializer` class itself:
 
 ```python
+from redis import Redis
 from rq import Worker
 from rq.serializers import JSONSerializer
 
-worker = Worker('foo', serializer='json')  # or: serializer=JSONSerializer
+worker = Worker('foo', connection=Redis(), serializer='json')  # or: serializer=JSONSerializer
 ```
 
 You can also use the same serializer when creating the queue object:
 
 ```python
+from redis import Redis
 from rq import Queue, Worker
 from rq.serializers import JSONSerializer
 
-queue = Queue('foo', serializer='json')        # or: serializer=JSONSerializer
-worker = Worker([queue], serializer='json')    # or: serializer=JSONSerializer
+queue = Queue('foo', connection=Redis(), serializer='json')  # or: serializer=JSONSerializer
+worker = Worker([queue], serializer='json')                  # or: serializer=JSONSerializer
 ```
 
 When starting workers from the command line, pass the serializer (the shorthand `json` resolves to `rq.serializers.JSONSerializer`; a dotted import path also works):
@@ -361,9 +363,10 @@ worker to make subsequent jobs use the updated code.
 
 Usage:
 ```python
+from redis import Redis
 from rq import SimpleWorker, Queue
 
-queue = Queue('default')
+queue = Queue('default', connection=Redis())
 worker = SimpleWorker([queue])
 worker.work()
 ```
@@ -426,9 +429,10 @@ It requires POSIX; use `SimpleWorker` on Windows.
 
 Usage:
 ```python
+from redis import Redis
 from rq import SpawnWorker, Queue
 
-queue = Queue('default')
+queue = Queue('default', connection=Redis())
 worker = SpawnWorker([queue])
 worker.work()
 ```
