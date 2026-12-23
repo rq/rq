@@ -3,6 +3,7 @@ import json
 import queue
 import time
 import zlib
+from collections import UserList
 from datetime import datetime, timezone
 from pickle import dumps, loads
 from uuid import uuid4
@@ -116,6 +117,11 @@ class TestJob(RQTestCase):
         self.assertEqual(job.func, n.div)
         self.assertEqual(job.instance, n)
         self.assertEqual(job.args, (4,))
+
+    def test_instance_method_of_falsy_object(self):
+        """A method of an empty object is called on that object."""
+        job = Job.create(func=UserList().copy, connection=self.connection)
+        self.assertEqual(job.func(), [])
 
     def test_create_job_with_serializer(self):
         """Creation of jobs with serializer for instance methods."""

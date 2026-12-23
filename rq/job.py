@@ -534,7 +534,7 @@ class Job:
         if func_name is None:
             return None
 
-        if self.instance:
+        if self.instance is not None:
             return getattr(self.instance, func_name)
 
         return import_attribute(func_name)
