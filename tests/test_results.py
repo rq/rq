@@ -2,6 +2,10 @@ import tempfile
 import time
 from datetime import timedelta
 
+from redis import ConnectionPool, Redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry as RedisRetry
+
 from rq.defaults import DEFAULT_FAILURE_TTL, UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
 from rq.executions import prepare_execution
 from rq.job import Job, Retry
@@ -403,3 +407,25 @@ class TestResult(RQTestCase):
         Result.create(job, Result.Type.SUCCESSFUL, ttl=10, return_value=2)
         result_blocking = Result.fetch_latest(job, timeout=1)
         self.assertEqual(result_blocking.return_value, 2)
+
+    def _job_with_client(self, job_id, **overrides):
+        """Returns the job fetched through a client with other connection settings."""
+        kwargs = {**self.connection.connection_pool.connection_kwargs, **overrides}
+        client = Redis(connection_pool=ConnectionPool(**kwargs))
+        self.addCleanup(client.connection_pool.disconnect)
+        return Job.fetch(job_id, connection=client)
+
+    def test_blocking_result_timeout_longer_than_socket_timeout(self):
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(say_hello)
+        job = self._job_with_client(job.id, socket_timeout=2, retry=RedisRetry(NoBackoff(), 0))
+
+        self.assertIsNone(job.latest_result(timeout=3))
+
+    def test_blocking_result_with_resp3(self):
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(say_hello)
+        Result.create(job, Result.Type.SUCCESSFUL, ttl=10, return_value=1)
+        job = self._job_with_client(job.id, protocol=3)
+
+        self.assertEqual(job.latest_result(timeout=1).return_value, 1)
