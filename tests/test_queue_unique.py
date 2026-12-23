@@ -134,3 +134,16 @@ class TestEnqueueJobUnique(RQTestCase):
             queue.enqueue_job(job, unique=True, pipeline=pipe)
             self.assertEqual(queue.job_ids, [job.id])
             self.assertEqual(Queue.all(connection=self.connection), [queue])
+
+    def test_sync_unique_enqueue_registers_only_the_accepted_queue(self):
+        first = Queue('first', connection=self.connection, is_async=False)
+        second = Queue('second', connection=self.connection, is_async=False)
+
+        job = first.enqueue(say_hello, job_id='sync-shared-id', unique=True)
+        self.assertEqual(job.get_status(), JobStatus.FINISHED)
+        self.assertEqual(first.job_ids, [])
+
+        with self.assertRaises(DuplicateJobError):
+            second.enqueue(say_hello, job_id=job.id, unique=True)
+
+        self.assertEqual(Queue.all(connection=self.connection), [first])
