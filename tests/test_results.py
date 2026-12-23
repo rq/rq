@@ -239,6 +239,28 @@ class TestResult(RQTestCase):
         Result.create(job, Result.Type.SUCCESSFUL, ttl=10, return_value=1)
         self.assertEqual(Result.count(job), 2)
 
+    def test_expire_in_changes_ttl_without_appending_a_result(self):
+        job = Queue(connection=self.connection, is_async=False).enqueue(say_hello, result_ttl=60)
+        result = job.latest_result()
+        key = Result.get_key(job.id)
+
+        result.expire_in(seconds=300)
+        self.assertTrue(295 < self.connection.ttl(key) <= 300)
+        self.assertEqual(job.results(), [result])
+        self.assertTrue(55 < self.connection.ttl(job.key) <= 60)
+
+    def test_expire_in_persists_or_deletes_the_entire_history(self):
+        job = Queue(connection=self.connection).enqueue(say_hello)
+        first = Result.create_failure(job, ttl=60, exc_string='exception')
+        last = Result.create(job, Result.Type.SUCCESSFUL, ttl=60, return_value=1)
+
+        first.expire_in(-1)
+        self.assertEqual(self.connection.ttl(Result.get_key(job.id)), -1)
+        self.assertEqual(job.results(), [last, first])
+
+        last.expire_in(0)
+        self.assertEqual(Result.count(job), 0)
+
     def test_delete_all(self):
         """Result.delete_all(job) deletes all results from Redis"""
         queue = Queue(connection=self.connection)

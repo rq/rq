@@ -79,6 +79,16 @@ You can do the following:
     q.enqueue(foo, result_ttl=0)  # result gets deleted immediately
     q.enqueue(foo, result_ttl=-1)  # result never expires--you should delete jobs manually
 
+After a job finishes, use `result.expire_in(seconds)` to reset the TTL for its
+entire result history. The job's own TTL stays unchanged. Pass `-1` to keep
+the history indefinitely or `0` to delete it immediately.
+
+```python
+result = job.latest_result()
+if result is not None:
+    result.expire_in(3600)  # Keep the result history for one hour from now
+```
+
 ## Asking RQ to Retry
 _New in version 2.1.0._
 

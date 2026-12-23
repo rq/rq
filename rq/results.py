@@ -289,6 +289,17 @@ class Result:
     def get_key(cls, job_id):
         return f'{RQ_KEY_PREFIX}:results:{job_id}'
 
+    def expire_in(self, seconds: int) -> None:
+        """Reset the TTL for this job's entire result history.
+
+        Use -1 to keep the history indefinitely or 0 to delete it immediately.
+        """
+        key = self.get_key(self.job_id)
+        if seconds == -1:
+            self.connection.persist(key)
+        else:
+            self.connection.expire(key, seconds)
+
     def save(self, ttl, pipeline=None):
         """Save result data to Redis"""
         key = self.get_key(self.job_id)
