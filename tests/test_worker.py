@@ -1291,6 +1291,36 @@ class TestWorker(RQTestCase):
         p.join(1)
         self.assertEqual(len(q), 0)
 
+    def test_suspend_while_waiting_for_job(self):
+        """A job dequeued by a worker that was already waiting goes back to the front of its queue"""
+        dequeue_any = Queue.dequeue_any
+
+        def suspend_and_dequeue(*args, **kwargs):
+            suspend(self.connection)
+            return dequeue_any(*args, **kwargs)
+
+        # Only a single queue uses an intermediate queue
+        for queue_names in (['foo'], ['bar', 'baz']):
+            with self.subTest(queue_names=queue_names):
+                queues = [Queue(name, connection=self.connection) for name in queue_names]
+                jobs = [queues[0].enqueue(say_hello), queues[0].enqueue(say_hello)]
+
+                w = Worker(queues, connection=self.connection)
+                with mock.patch.object(Queue, 'dequeue_any', suspend_and_dequeue):
+                    worked = w.work(burst=True)
+                resume(self.connection)
+
+                self.assertFalse(worked)
+                self.assertEqual(queues[0].job_ids, [job.id for job in jobs])
+                self.assertEqual(queues[0].intermediate_queue.get_job_ids(), [])
+                self.assertEqual(jobs[0].get_status(), JobStatus.QUEUED)
+
+                w.work(burst=True)
+                self.assertEqual(queues[0].job_ids, [])
+                for job in jobs:
+                    self.assertEqual(job.get_status(), JobStatus.FINISHED)
+                    self.assertEqual(len(job.results()), 1)
+
     @slow
     def test_suspend_with_duration(self):
         q = Queue(connection=self.connection)
