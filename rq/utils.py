@@ -19,6 +19,7 @@ import sys
 import warnings
 from collections.abc import Callable, Generator, Iterable, Sequence
 from enum import Enum
+from operator import attrgetter
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -208,17 +209,11 @@ def import_attribute(name: str) -> Callable[..., Any]:
     attribute_name = '.'.join(attribute_bits)
     if hasattr(module, attribute_name):
         return getattr(module, attribute_name)
-    # staticmethods
-    attribute_name = attribute_bits.pop()
-    attribute_owner_name = '.'.join(attribute_bits)
+    # A static method's __qualname__ can include more than one enclosing class.
     try:
-        attribute_owner = getattr(module, attribute_owner_name)
-    except:  # noqa
-        raise ValueError(f'Invalid attribute name: {attribute_name}')
-
-    if not hasattr(attribute_owner, attribute_name):
-        raise ValueError(f'Invalid attribute name: {name}')
-    return getattr(attribute_owner, attribute_name)
+        return attrgetter(attribute_name)(module)
+    except AttributeError as exc:
+        raise ValueError(f'Invalid attribute name: {name}') from exc
 
 
 def import_worker_class(name: str) -> type[BaseWorker]:

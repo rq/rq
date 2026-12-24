@@ -183,6 +183,13 @@ class TestUtils(RQTestCase):
         self.assertRaises(ValueError, import_attribute, 'non.existent.module')
         self.assertRaises(ValueError, import_attribute, 'rq.worker.WrongWorker')
 
+    def test_import_attribute_nested_static_method(self):
+        method = fixtures.ClassWithAStaticMethod.Nested.static_method
+        job = Job.create(method, connection=self.connection)
+        self.assertIs(job.func, method)
+        with self.assertRaises(ValueError):
+            import_attribute('tests.fixtures.ClassWithAStaticMethod.Nested.missing')
+
     def test_import_attribute_nested_import_errors(self):
         """Import errors raised inside the target module are not hidden"""
         with TemporaryDirectory() as directory, patch.object(sys, 'path', [directory, *sys.path]):
