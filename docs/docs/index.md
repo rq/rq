@@ -8,7 +8,7 @@ asynchronously in a worker (background) process.  Any Python function can be
 invoked asynchronously, by simply pushing a reference to the function and its
 arguments onto a queue.  This is called _enqueueing_.
 
-RQ supports Redis >= 5 and Valkey >= 7.2.
+RQ supports Redis >= 6.2 and Valkey >= 7.2.
 
 
 ## Enqueueing Jobs
@@ -291,7 +291,7 @@ the `Dependency` class that will allow you to dictate how to handle job failures
 The `Dependency(jobs=...)` parameter accepts:
 - a string representing a single job id
 - a Job object
-- an iteratable of job id strings and/or Job objects
+- an iterable of job id strings and/or Job objects
 - `enqueue_at_front` boolean parameter to put dependents at the front when they are enqueued
 
 Example:
@@ -593,6 +593,12 @@ time.sleep(1)
 print(job.return_value())
 ```
 
+The decorator's `at_front` setting is a default. Pass `at_front=True` or
+`at_front=False` to `delay()` or `enqueue()` to override it for a single job.
+
+
+If `result_ttl` is omitted, decorated jobs use the worker's `default_result_ttl`
+(500 seconds by default). Set `result_ttl` on the decorator to override it.
 
 ## Bypassing workers
 

@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from rq import Queue, cron_job_registry, utils
 from rq.cron import CronJob, CronScheduler, get_cron_job_history_key, get_cron_job_ids
-from rq.defaults import DEFAULT_CRON_JOB_HISTORY_TTL, DEFAULT_RESULT_TTL
+from rq.defaults import DEFAULT_CRON_JOB_HISTORY_TTL
 from rq.utils import NOT_JSON_SERIALIZABLE
 from rq.webhook import Webhook
 from tests import RQTestCase, system_timezone
@@ -183,7 +183,7 @@ class TestCronJob(RQTestCase):
 
         self.assertEqual(job.kwargs, kwargs)
         self.assertIsNone(job.ttl)
-        self.assertEqual(job.result_ttl, DEFAULT_RESULT_TTL)
+        self.assertIsNone(job.result_ttl)
         self.assertEqual(job.perform(), (('Hello',), kwargs))
 
     def test_enqueue_records_job_history(self):
@@ -436,8 +436,8 @@ class TestCronJob(RQTestCase):
         self.assertEqual(cron_data['cron'], '0 9 * * MON-FRI')
         self.assertEqual(cron_data['ttl'], 300)
         self.assertEqual(cron_data['failure_ttl'], 1800)
-        # result_ttl should have default value
-        self.assertEqual(cron_data['result_ttl'], 500)
+        # An omitted result_ttl is left to the worker, so it is not serialized
+        self.assertNotIn('result_ttl', cron_data)
 
         # Check restored fields match original
         self.assertEqual(restored_cron.queue_name, cron_job.queue_name)

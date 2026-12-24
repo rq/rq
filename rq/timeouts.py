@@ -82,8 +82,8 @@ class UnixSignalDeathPenalty(BaseDeathPenalty):
 class TimerDeathPenalty(BaseDeathPenalty):
     def __init__(self, timeout, exception=JobTimeoutException, **kwargs):
         super().__init__(timeout, exception, **kwargs)
-        self._target_thread_id = threading.current_thread().ident
-        self._timer = None
+        self._target_thread_id = threading.get_ident()
+        self._timer: threading.Timer | None = None
 
         # Monkey-patch exception with the message ahead of time
         # since PyThreadState_SetAsyncExc can only take a class
@@ -119,10 +119,9 @@ class TimerDeathPenalty(BaseDeathPenalty):
 
     def cancel_death_penalty(self):
         """Cancels the timer."""
-        if self._timeout <= 0:
-            return
-        self._timer.cancel()
-        self._timer = None
+        if self._timer:
+            self._timer.cancel()
+            self._timer = None
 
 
 def get_default_death_penalty_class() -> type[BaseDeathPenalty]:

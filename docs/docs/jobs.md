@@ -235,9 +235,12 @@ Note: if you want to enqueue the dependents of the job you
 are trying to cancel use the following:
 
 ```python
+from redis import Redis
 from rq import cancel_job
+
 cancel_job(
   '2eafc1e6-48c2-464b-a0ff-88fd199d039c',
+  connection=Redis(),
   enqueue_dependents=True
 )
 ```
@@ -329,7 +332,7 @@ job = q.enqueue(count_words_at_url,
 
 ## Job Position in Queue
 
-For user feedback or debuging it is possible to get the position of a job
+For user feedback or debugging it is possible to get the position of a job
 within the work queue. This allows to track the job processing through the
 queue.
 

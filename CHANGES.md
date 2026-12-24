@@ -1,4 +1,27 @@
-### RQ 3.0 (unreleased)
+### RQ 3.1 (2026-12-10)
+
+* RQ now requires Redis 6.2 or later, or Valkey 7.2 or later. Thanks @selwin!
+* Failure results now expire after one year by default when `failure_ttl` is omitted. Thanks @selwin!
+* `StartedJobRegistry.cleanup()` now takes a per-queue lock to prevent concurrent cleanups from retrying or failing the same abandoned job twice. Thanks @selwin!
+* On Windows, `SimpleWorker` now shuts down gracefully when its parent sends `CTRL_BREAK_EVENT`. Thanks @anish-yen!
+* The docs now show how to pass a Redis connection to `cancel_job()` and clarify that `rq worker-pool` starts one worker by default. Thanks @JuanFKurucz and @PRIMITIFA!
+
+### RQ 3.0.1 (2026-11-28)
+
+* Workers now fall back to `CLIENT LIST` when redis-py cannot parse a `CLIENT INFO` response. Thanks @anish-yen!
+* Execution heartbeats now restore expired execution records, and `Job.delete()` works even when execution records are missing or incomplete. Thanks @swarnakumar!
+* The worker's scheduler now honors the configured `job_class` and `queue_class`. Thanks @ericdelorefice!
+* `WorkerPool` now passes its configured `job_class` and serializer to the queues it creates. Thanks @ericdelorefice!
+* `Group.get_jobs()` now uses the group's serializer, and `Result.all()` and `Result.fetch_latest()` default to the job's serializer. Thanks @anish-yen!
+* `get_expiration_time()` now returns `None` for jobs that never expire. Thanks @LuisFigueroaG!
+* `RQ_KEY_PREFIX` now accepts `/` in prefixes like `myapp/rq`. Thanks @paltman!
+* The Docker release workflow now pushes GitHub-hosted worker images to `ghcr.io/rq/rq/worker`. Thanks @selwin!
+* Fixed typos in the documentation and docstrings. Thanks @sarankumar1325!
+* Documented how to run RQ on Valkey and Dragonfly. Thanks @ishanjainn!
+* Ensure jobs that are rate limited in the same second are enqueued in the right order. Thanks @anish-yen!
+* Fixed Redis connection leak in `get_unique_enqueue_script()`. Thanks @ericdelorefice!
+
+### RQ 3.0 (2026-10-28)
 
 New Features:
 * Added [concurrency rate limits](https://python-rq.org/docs/#concurrency-rate-limits) via `queue.enqueue(func, rate_limit=RateLimit(...))`. Thanks @selwin!
@@ -6,6 +29,12 @@ New Features:
 * Workers can now track multiple executions, exposed via `worker.get_current_executions()` and `worker.current_execution_count`. Thanks @selwin!
 * Added `send_stop_execution_command()` to stop a single execution of a job. Thanks @selwin!
 * `Execution` now stores its job ID. Thanks @selwin!
+* `SpawnWorker` now works with Unix sockets. Thanks @zhechen-cs!
+* RQ will now retry connecting to Redis on `TimeoutError`. Thanks @gotoUSA!
+* Officially support Python 3.15. Thanks @selwin!
+* `rq worker-pool` now supports `--queue-class` argument. Thanks @LindseyZ1205!
+* `Worker` now uses the more efficient `client_info()` instead of `client_list()` when available. Thanks @kylejn27!
+* `Group.clean_registries()` is now much more efficient. Thanks @kylejn27!
 
 Breaking Changes:
 * `SpawnWorker` now uses `os.posix_spawn()` and requires POSIX. Thanks @selwin!
@@ -26,7 +55,6 @@ Breaking Changes:
 * `get_current_job()` now uses `contextvars` instead of thread-locals; gevent-based custom workers need `greenlet` >= 0.4.17. Thanks @selwin!
 
 Bug Fixes:
-* `UnixSignalDeathPenalty` restores the previous `SIGALRM` handler when the timeout block ends, instead of installing `SIG_DFL`.
 * `Queue.get_job_ids()` and `Queue.get_jobs()` now return an empty slice when `length=0`. Thanks @JackyHsu-X!
 * `Job.delete()` and `Queue.empty()` now also remove the deleted jobs' stored execution results. Thanks @MokiMeow!
 * `enqueue_at()` and `enqueue_in()` now honor `unique=True`. Thanks @jamalkamaladdin!
@@ -35,6 +63,22 @@ Bug Fixes:
 * `StartedJobRegistry.cleanup()` now sends `failed` webhooks for abandoned jobs and no longer aborts when a failure callback raises. Thanks @selwin!
 * Event loops are now closed after coroutine jobs finish. Thanks @Kuang-xianxin!
 * You can now pass in `Iterable` to `queue.enqueue_many()`. Thanks @liuyinchu!
+* Fixed a bug where `enqueue_at_front` is not respected when job returns `Retry` result. Thanks @ericdelorefice!
+* `at_front` should be respected when enqueueing jobs with met dependencies during `enqueue_many()`. Thanks @ericdelorefice!
+* `rq enqueue` now properly handles `--job-class` argument. Thanks @LuisFigueroaG!
+* `rq enqueue` CLI command now properly handles `--at-front` when used in conjunction with `--schedule-in`. Thanks @ericdelorefice!
+* Fixed a bug where job result is not passed to success callbacks when jobs are synchronously with `result_ttl=0`. Thanks @nk-batman21!
+* Fixed `at_front` and `result_ttl` argument parsing when enqueueing a decorated function. Thanks @jipeng6036-del and @zhechen-cs!
+* Fixed a bug in repeat interval calculation when number of intervals is less than number of repeats. Thanks @zhechen-cs!
+* Fixed a bug where `ttl` is not expected when enqueueing a deferred job using `enqueue_many()`. Thanks @LindseyZ1205!
+* Fixed DST handling when a naive datetime is passed into `enqueue_at()`. Thanks @ericdelorefice!
+* `enqueue_at()` now respects pipeline argument. Thanks @Lindseyz1205!
+* Enqueuing a job with a `Dependency(allow_failure=True)` with an already failed dependency now works as expected. Thanks @LindseyZ1205!
+* `worker.maintain_heartbeats()` will no longer recreate a worker hash without TTL. Thanks @diegopasqualin-beyond!
+* `queue.get_job_ids(length=0)` now returns an empty list instead of all job IDs. Thanks @JackyHsu-X!
+* Fixed CronJob `kwargs` parsing. Thanks @LindseyZ1205!
+* Fixed a bug where workers may lose jobs while waiting for schedulers to stop. Thanks @laulauraluo!
+* `SpawnWorker` now works properly over SSL and Unix sockets. Thanks @LindseyZ1205 and @zhechen-cs!
 
 ### RQ 2.12.0 (2026-08-30)
 * Added `CronJobRegistry` so cron job histories can be monitored without an active `CronScheduler`. Thanks @selwin!
