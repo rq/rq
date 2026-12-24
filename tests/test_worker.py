@@ -21,7 +21,7 @@ import redis.exceptions
 from rq import Queue, SimpleWorker, Worker
 from rq.connections import get_connection_kwargs
 from rq.defaults import DEFAULT_MAINTENANCE_TASK_INTERVAL, DEFAULT_WORKER_TTL
-from rq.job import Job, JobStatus, Retry
+from rq.job import ZSTD_MAGIC, Job, JobStatus, Retry
 from rq.registry import FailedJobRegistry, FinishedJobRegistry, StartedJobRegistry
 from rq.results import Result
 from rq.serializers import JSONSerializer
@@ -443,6 +443,28 @@ class TestWorker(RQTestCase):
 
         # An exception should be logged here at ERROR level
         self.assertIn('DeserializationError', mock_logger_error.call_args[0][3])
+
+    @mock.patch('rq.job.zstd', None)
+    def test_unsupported_zstd_job_is_failed(self):
+        """A worker without Zstandard support fails the job, keeps its data and carries on with other jobs."""
+        zstd_data = ZSTD_MAGIC + b'data'
+        foo_queue = Queue('foo', connection=self.connection)
+        bar_queue = Queue('bar', connection=self.connection)
+
+        # A single queue is dequeued with LMOVE, multiple queues with LPOP
+        for queues in ([foo_queue], [foo_queue, bar_queue]):
+            zstd_job = foo_queue.enqueue(say_hello)
+            self.connection.hset(zstd_job.key, 'data', zstd_data)
+            job = foo_queue.enqueue(say_hello)
+
+            Worker(queues, connection=self.connection).work(burst=True)
+
+            self.assertEqual(zstd_job.get_status(), JobStatus.FAILED)
+            self.assertIn(zstd_job, FailedJobRegistry(queue=foo_queue))
+            self.assertIn('Zstandard', zstd_job.latest_result().exc_string)
+            self.assertEqual(self.connection.hget(zstd_job.key, 'data'), zstd_data)
+            self.assertEqual(foo_queue.intermediate_queue.get_job_ids(), [])
+            self.assertEqual(job.get_status(), JobStatus.FINISHED)
 
     def test_heartbeat(self):
         """Heartbeat saves last_heartbeat"""

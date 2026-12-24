@@ -1,10 +1,12 @@
 import json
 from datetime import datetime, timedelta, timezone
+from unittest import skipIf
 from unittest.mock import patch
 
 from rq import Queue, Retry
 from rq.exceptions import DuplicateJobError
-from rq.job import Job, JobStatus
+from rq.job import ZSTD_MAGIC, Job, JobStatus, zstd
+from rq.rate_limit import RateLimit
 from rq.registry import (
     CanceledJobRegistry,
     DeferredJobRegistry,
@@ -1003,6 +1005,49 @@ class TestUniqueJob(RQTestCase):
 
         # Verify the job is in the queue
         self.assertIn(job.id, queue.job_ids)
+
+    def enqueue_every_way(self, queue):
+        """Enqueue jobs through every code path that saves a new job."""
+        parent = queue.enqueue(say_hello)
+        in_an_hour = timedelta(hours=1)
+        return [
+            parent,
+            queue.enqueue(say_hello, depends_on=parent),
+            queue.enqueue(say_hello, job_id='unique', unique=True),
+            queue.enqueue(say_hello, rate_limit=RateLimit(key='key', concurrency=1)),
+            queue.enqueue_in(in_an_hour, say_hello),
+            queue.enqueue_in(in_an_hour, say_hello, job_id='unique-scheduled', unique=True),
+            *queue.enqueue_many([Queue.prepare_data(say_hello), Queue.prepare_data(say_hello, depends_on=parent)]),
+        ]
+
+    @skipIf(zstd is None, 'Requires Zstandard support')
+    def test_enqueue_with_zstd(self):
+        """Every way of enqueueing a job honors use_zstd."""
+        queue = Queue(connection=self.connection, use_zstd=True)
+        jobs = self.enqueue_every_way(queue)
+        for job in jobs:
+            self.assertTrue(self.connection.hget(job.key, 'data').startswith(ZSTD_MAGIC))
+
+        Worker([queue], connection=self.connection).work(burst=True)
+        self.assertEqual(jobs[0].get_status(), JobStatus.FINISHED)
+
+    def test_enqueue_with_job_class_without_use_zstd(self):
+        """Job classes overriding save() or to_dict() without use_zstd work when it is not enabled."""
+
+        class CustomSaveJob(Job):
+            def save(self, pipeline=None, include_meta=True, include_result=True):
+                super().save(pipeline=pipeline, include_meta=include_meta, include_result=include_result)
+
+        class CustomToDictJob(Job):
+            def to_dict(self, include_meta=True, include_result=True):
+                return super().to_dict(include_meta=include_meta, include_result=include_result)
+
+        for job_class in (CustomSaveJob, CustomToDictJob):
+            with self.subTest(job_class=job_class.__name__):
+                self.connection.flushdb()
+                queue = Queue(connection=self.connection, job_class=job_class)
+                for job in self.enqueue_every_way(queue):
+                    self.assertTrue(Job.exists(job.id, connection=self.connection))
 
 
 class TestJobScheduling(RQTestCase):

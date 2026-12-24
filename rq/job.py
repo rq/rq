@@ -15,6 +15,11 @@ from uuid import uuid4
 
 from redis import WatchError
 
+try:
+    from compression import zstd  # type: ignore[import-not-found, unused-ignore]
+except ImportError:  # Python < 3.14, or Python built without Zstandard
+    zstd = cast(Any, None)
+
 from .defaults import CALLBACK_TIMEOUT, RQ_KEY_PREFIX, UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
 from .types import FailureCallbackType, SuccessCallbackType
 
@@ -53,6 +58,9 @@ from .webhook import Webhook
 logger = logging.getLogger('rq.job')
 
 JOB_ID_PATTERN = re.compile(r'[A-Za-z0-9_-]+')
+
+# The first bytes of every Zstandard frame
+ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
 
 
 class JobStatus(str, Enum):
@@ -219,8 +227,9 @@ class Job:
         self._status: JobStatus = JobStatus.CREATED
         self._dependency_ids: list[str] = []
         self.meta: dict[str, Any] = {}
-        # Stored meta that could not be deserialized here, kept so a save writes it back unchanged.
+        # Stored meta and data that could not be read here, kept so a save writes them back unchanged.
         self._unreadable_meta: bytes | None = None
+        self._unreadable_data: bytes | None = None
         self.serializer = resolve_serializer(serializer)
         # Tracks remaining retries for exception-based retry. Set to retry.max when a job
         # is enqueued with retry=Retry(...) via queue.enqueue(). Decremented each time
@@ -609,6 +618,11 @@ class Job:
         Raises:
             DeserializationError: Cathes any deserialization error (since serializers are generic)
         """
+        if self._data is self._unreadable_data:
+            raise DeserializationError(
+                'Cannot decompress Zstandard job data. Make sure this process runs Python >= 3.14 '
+                'built with Zstandard support.'
+            )
         try:
             self._func_name, self._instance, self._args, self._kwargs = self.serializer.loads(self.data)
         except Exception as e:
@@ -980,11 +994,18 @@ class Job:
         except KeyError:
             raise NoSuchJobError(f'Unexpected job format: {obj}')
 
-        try:
-            self.data = zlib.decompress(raw_data)
-        except zlib.error:
-            # Fallback to uncompressed string
-            self.data = raw_data
+        self._unreadable_data = None
+        if raw_data.startswith(ZSTD_MAGIC):
+            try:
+                self.data = zstd.decompress(raw_data)
+            except Exception:  # zstd is None or the data is corrupt
+                self.data = self._unreadable_data = raw_data
+        else:
+            try:
+                self.data = zlib.decompress(raw_data)
+            except zlib.error:
+                # Fallback to uncompressed string
+                self.data = raw_data
 
         self.created_at = str_to_date(v) if (v := obj.get('created_at')) else now()
         self.origin = as_text(obj['origin']) if obj.get('origin') else ''
@@ -1087,7 +1108,7 @@ class Job:
             raise NoSuchJobError(f'No such job: {self.key}')
         self.restore(data)
 
-    def to_dict(self, include_meta: bool = True, include_result: bool = True) -> dict:
+    def to_dict(self, include_meta: bool = True, include_result: bool = True, use_zstd: bool = False) -> dict:
         """Returns a serialization of the current job instance
 
         You can exclude serializing the `meta` dictionary by setting
@@ -1096,13 +1117,14 @@ class Job:
         Args:
             include_meta (bool, optional): Whether to include the Job's metadata. Defaults to True.
             include_result (bool, optional): Whether to include the Job's result. Defaults to True.
+            use_zstd (bool, optional): Whether to compress `data` with Zstandard instead of zlib. Defaults to False.
 
         Returns:
             dict: The Job serialized as a dictionary
         """
         obj: dict[str, Any] = {
             'created_at': utcformat(self.created_at or now()),
-            'data': zlib.compress(self.data),
+            'data': self._compress_data(use_zstd),
             'success_callback_name': self._success_callback_name if self._success_callback_name else '',
             'failure_callback_name': self._failure_callback_name if self._failure_callback_name else '',
             'stopped_callback_name': self._stopped_callback_name if self._stopped_callback_name else '',
@@ -1179,7 +1201,13 @@ class Job:
         return obj
 
     # TODO: Remove include_result parameter in RQ 3.0 - results are now always saved to Redis streams
-    def save(self, pipeline: Pipeline | None = None, include_meta: bool = True, include_result: bool = True):
+    def save(
+        self,
+        pipeline: Pipeline | None = None,
+        include_meta: bool = True,
+        include_result: bool = True,
+        use_zstd: bool = False,
+    ):
         """Dumps the current job instance to its corresponding Redis key.
 
         Exclude saving the `meta` dictionary by setting
@@ -1193,17 +1221,30 @@ class Job:
             include_meta (bool, optional): Whether to include the job's metadata. Defaults to True.
             include_result (bool, optional): Whether to include the job's result. Defaults to True.
                 TODO: Remove this parameter in RQ 3.0 - results are now always saved to Redis streams.
+            use_zstd (bool, optional): Whether to compress `data` with Zstandard instead of zlib. Defaults to False.
         """
         key = self.key
         connection = pipeline if pipeline is not None else self.connection
 
-        mapping = self.to_dict(include_meta=include_meta, include_result=include_result)
+        # Pass use_zstd only when enabled, subclasses may override to_dict() without it
+        zstd_kwargs = {'use_zstd': True} if use_zstd else {}
+        mapping = self.to_dict(include_meta=include_meta, include_result=include_result, **zstd_kwargs)
         connection.hset(key, mapping=mapping)
 
     def save_meta(self):
         """Stores job meta from the job instance to the corresponding Redis key."""
         meta = self._serialize_meta()
         self.connection.hset(self.key, 'meta', meta)
+
+    def _compress_data(self, use_zstd: bool) -> bytes:
+        # Write data this process could not decompress back as is, so that another worker can still read it
+        if self._unreadable_data is not None and self._data is self._unreadable_data:
+            return self._unreadable_data
+        if not use_zstd:
+            return zlib.compress(self.data)
+        if zstd is None:
+            raise RuntimeError('use_zstd=True requires Python >= 3.14 built with Zstandard support')
+        return zstd.compress(self.data)
 
     def _serialize_meta(self) -> bytes:
         # If this process could not deserialize the stored meta and it is still the
