@@ -271,14 +271,13 @@ class Result:
             response = job.connection.xread({cls.get_key(job.id): '0-0'}, block=timeout_ms)
             if not response:
                 return None
-            if isinstance(response, dict):  # RESP3 reply: {stream: entries}
-                entries = next(iter(response.values()))
-                # redis-py adds one list level unless legacy_responses=False.
-                if isinstance(entries[0], list):
-                    entries = entries[0]
-            else:
-                entries = response[0][1]  # RESP2 reply: [[stream, entries]]
-            result_id, payload = entries[-1]  # Take most recent result.
+            if isinstance(response, dict):  # With protocol=3 or legacy_responses=False.
+                response = list(response.items())
+            response = response[0]  # Querying single stream only.
+            response = response[1]  # Xread also returns Result.id, which we don't need.
+            if isinstance(response[0], list):  # redis-py nests the entries of a dict reply once more.
+                response = response[0]
+            result_id, payload = response[-1]  # Take most recent result.
 
         else:
             # If not blocking, use xrevrange to load a single result (as xread will load them all).
