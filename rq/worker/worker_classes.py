@@ -8,7 +8,7 @@ import signal
 import sys
 import time
 from random import shuffle
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from redis import SSLConnection
 
@@ -157,6 +157,7 @@ class Worker(BaseWorker):
         logged and swallowed here.
         """
         self.log.warning('Worker %s: job %s stopped by user, moving job to FailedJobRegistry', self.name, job.id)
+        self.handle_execution_ended(job, queue, job.stopped_callback_timeout)
         try:
             execute_stopped_callback(job, self.death_penalty_class)
         except Exception:
@@ -220,7 +221,7 @@ class SpawnWorker(Worker):
         """Spawns a work horse to perform the actual work using `os.posix_spawn()`."""
         os.environ['RQ_WORKER_ID'] = self.name
         os.environ['RQ_JOB_ID'] = job.id
-        os.environ['RQ_EXECUTION_ID'] = self.execution.id  # type: ignore
+        os.environ['RQ_EXECUTION_ID'] = cast('Execution', self.execution).id
 
         redis_kwargs = get_connection_kwargs(self.connection)
         if 'path' in redis_kwargs:

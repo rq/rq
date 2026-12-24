@@ -80,8 +80,8 @@ class UnixSignalDeathPenalty(BaseDeathPenalty):
 class TimerDeathPenalty(BaseDeathPenalty):
     def __init__(self, timeout, exception=JobTimeoutException, **kwargs):
         super().__init__(timeout, exception, **kwargs)
-        self._target_thread_id = threading.current_thread().ident
-        self._timer = None
+        self._target_thread_id = threading.get_ident()
+        self._timer: threading.Timer | None = None
         self._fired = False
 
     def __exit__(self, type, value, traceback):
@@ -123,10 +123,9 @@ class TimerDeathPenalty(BaseDeathPenalty):
 
     def cancel_death_penalty(self):
         """Cancels the timer."""
-        if self._timeout <= 0:
-            return
-        self._timer.cancel()
-        self._timer = None
+        if self._timer:
+            self._timer.cancel()
+            self._timer = None
 
 
 def get_default_death_penalty_class() -> type[BaseDeathPenalty]:

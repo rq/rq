@@ -173,6 +173,8 @@ register(
 )
 ```
 
+If you omit `result_ttl`, the worker's `--results-ttl` applies (500 seconds by default).
+
 Since configuration files are standard Python modules, you can include conditional logic. For example:
 
 ```python
