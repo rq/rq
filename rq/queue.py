@@ -491,22 +491,21 @@ class Queue:
 
         return CanceledJobRegistry(queue=self, job_class=self.job_class, serializer=self.serializer)
 
-    def remove(self, job_or_id: Job | str, pipeline: Pipeline | None = None):
-        """Removes Job from queue, accepts either a Job instance or ID.
+    def remove(self, job_or_id: Job | str, pipeline: Pipeline | None = None, *, limit: int = 1):
+        """Removes matching entries from the queue without deleting the job.
 
         Args:
             job_or_id (Union[Job, str]): The Job instance or Job ID string.
             pipeline (Optional[Pipeline], optional): The Redis Pipeline. Defaults to None.
+            limit (int): Maximum number of matches to remove from the front (default 1).
+                Use 0 to remove all matches or a negative number to count from the back.
 
         Returns:
-            _type_: _description_
+            The number of entries removed, or the pipeline if the command was queued.
         """
         job_id = cast(str, job_or_id.id if isinstance(job_or_id, self.job_class) else job_or_id)
-
-        if pipeline is not None:
-            return pipeline.lrem(self.key, 1, job_id)
-
-        return self.connection.lrem(self.key, 1, job_id)
+        connection = pipeline if pipeline is not None else self.connection
+        return connection.lrem(self.key, limit, job_id)
 
     def compact(self):
         """Removes all "dead" jobs from the queue by cycling through it,
