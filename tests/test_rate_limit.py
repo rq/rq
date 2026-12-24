@@ -826,6 +826,25 @@ class TestRateLimitEnqueue(RQTestCase):
         self.assertEqual(job3.get_status(), JobStatus.QUEUED)
         self.assertEqual(job2.get_status(), JobStatus.CANCELED)
 
+    def test_reused_waiting_id_respects_new_rate_limit(self):
+        """Releasing the old slot must not promote a replacement waiting under a different key."""
+        first = RateLimit(key='first', concurrency=1)
+        second = RateLimit(key='second', concurrency=1)
+        holder_a = self.queue.enqueue(say_hello, rate_limit=first)
+        holder_b = self.queue.enqueue(say_hello, rate_limit=second)
+        expired = self.queue.enqueue(say_hello, job_id='reused', rate_limit=first)
+        self.connection.expire(expired.key, 0)
+        replacement = self.queue.enqueue(say_hello, job_id=expired.id, rate_limit=second)
+
+        holder_a.cancel()
+        self.assertEqual(replacement.get_status(), JobStatus.RATE_LIMITED)
+        self.assertNotIn(replacement.id, self.queue.job_ids)
+        self.assertEqual(RateLimitRegistry.from_job(holder_a).get_rate_limited_job_ids(), [])
+
+        holder_b.cancel()
+        self.assertEqual(replacement.get_status(), JobStatus.QUEUED)
+        self.assertEqual(self.queue.job_ids, [replacement.id])
+
     def test_delete_removes_from_registry_and_promotes_rate_limited(self):
         """Deleting a rate_limited rate-limited job removes it (without promotion);
         deleting the allowed job frees its slot and promotes the next rate_limited job.
