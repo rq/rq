@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from functools import wraps
-from typing import TYPE_CHECKING, Any, ParamSpec, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, Protocol, TypeVar, cast, overload
 
 if TYPE_CHECKING:
     from redis import Redis
@@ -13,12 +13,21 @@ from .callbacks import Callback
 from .queue import Queue
 from .webhook import Webhook
 
+_F = TypeVar('_F', bound=Callable[..., Any])
 _P = ParamSpec('_P')
-_R = TypeVar('_R', covariant=True)
+_R = TypeVar('_R')
 
 
-class _JobFunction(Protocol[_P, _R]):
-    def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _R: ...
+class _JobFunction(Protocol[_F]):
+    # Keep the full callable type, including overloads, until a method binds to an instance.
+    __call__: _F
+
+    @overload
+    def __get__(self, instance: None, owner: type) -> _JobFunction[_F]: ...
+    @overload
+    def __get__(
+        self: _JobFunction[Callable[Concatenate[Any, _P], _R]], instance: object, owner: type | None = None
+    ) -> _JobFunction[Callable[_P, _R]]: ...
 
     # Queued calls also accept RQ options such as job_id and at_front.
     enqueue: Callable[..., Job]
@@ -100,7 +109,7 @@ class job:  # noqa
         self.on_stopped = on_stopped
         self.webhooks = webhooks
 
-    def __call__(self, f: Callable[_P, _R]) -> _JobFunction[_P, _R]:
+    def __call__(self, f: _F) -> _JobFunction[_F]:
         @wraps(f)
         def delay(*args: Any, **kwargs: Any) -> Job:
             if isinstance(self.queue, str):
@@ -138,7 +147,7 @@ class job:  # noqa
                 webhooks=self.webhooks,
             )
 
-        decorated = cast(_JobFunction[_P, _R], f)
+        decorated = cast(_JobFunction[_F], f)
         decorated.delay = delay  # TODO: Remove this in 3.0
         decorated.enqueue = delay
         return decorated
