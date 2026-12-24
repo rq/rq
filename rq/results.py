@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import math
-import time
 import zlib
 from base64 import b64decode, b64encode
 from datetime import datetime, timezone
@@ -267,23 +265,27 @@ class Result:
         if serializer is None:
             serializer = job.serializer
         if timeout:
-            # Block in short slices so that no single XREAD outlasts the client's socket timeout.
-            # xread only waits for a result here; its reply format depends on the RESP protocol.
-            deadline = time.monotonic() + timeout
-            socket_timeout = job.connection.connection_pool.connection_kwargs.get('socket_timeout')
-            max_block = min(1.0, socket_timeout / 2) if socket_timeout else 1.0
-            while (remaining := deadline - time.monotonic()) > 0:
-                # "0-0" is the first item in the stream, like '-' for xrevrange. xread takes
-                # milliseconds, and block=0 would block forever.
-                block_ms = math.ceil(min(remaining, max_block) * 1000)
-                if job.connection.xread({cls.get_key(job.id): '0-0'}, count=1, block=block_ms):
-                    break
+            # Unlike blpop, xread timeout is in milliseconds. "0-0" is the special value for the
+            # first item in the stream, like '-' for xrevrange.
+            timeout_ms = timeout * 1000
+            response = job.connection.xread({cls.get_key(job.id): '0-0'}, block=timeout_ms)
+            if not response:
+                return None
+            if isinstance(response, dict):  # RESP3 reply: {stream: entries}
+                entries = next(iter(response.values()))
+                # redis-py adds one list level unless legacy_responses=False.
+                if isinstance(entries[0], list):
+                    entries = entries[0]
+            else:
+                entries = response[0][1]  # RESP2 reply: [[stream, entries]]
+            result_id, payload = entries[-1]  # Take most recent result.
 
-        # xrevrange loads a single result, the most recent one.
-        response = job.connection.xrevrange(cls.get_key(job.id), '+', '-', count=1)
-        if not response:
-            return None
-        result_id, payload = response[0]
+        else:
+            # If not blocking, use xrevrange to load a single result (as xread will load them all).
+            response = job.connection.xrevrange(cls.get_key(job.id), '+', '-', count=1)
+            if not response:
+                return None
+            result_id, payload = response[0]
 
         res = cls.restore(job.id, result_id.decode(), payload, connection=job.connection, serializer=serializer)
         return res
