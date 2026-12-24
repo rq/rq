@@ -33,13 +33,14 @@ class RateLimit:
 # its queue (front if enqueue_at_front is set) and marked queued. Returns the promoted job ids.
 # Job and queue keys depend on the popped job, so they're built from the passed prefixes.
 # KEYS: allowed_key, rate_limited_key
-# ARGV: concurrency, timestamp, enqueued_at, queue_key_prefix, job_key_prefix
+# ARGV: concurrency, timestamp, enqueued_at, queue_key_prefix, job_key_prefix, rate_limit_key
 ACQUIRE_AND_ENQUEUE_SCRIPT = """
 local concurrency = tonumber(ARGV[1])
 local timestamp = tonumber(ARGV[2])
 local enqueued_at = ARGV[3]
 local queue_key_prefix = ARGV[4]
 local job_key_prefix = ARGV[5]
+local rate_limit_key = ARGV[6]
 local promoted = {}
 
 while redis.call('ZCARD', KEYS[1]) < concurrency do
@@ -49,10 +50,10 @@ while redis.call('ZCARD', KEYS[1]) < concurrency do
     end
     local job_id = result[1]
     local job_key = job_key_prefix .. job_id
-    local fields = redis.call('HMGET', job_key, 'origin', 'status', 'enqueue_at_front')
-    local origin, status, enqueue_at_front = fields[1], fields[2], fields[3]
-    -- Drop stale entries (missing hash, no origin or not rate_limited); ZPOPMIN removed them.
-    if origin and status == 'rate_limited' then
+    local fields = redis.call('HMGET', job_key, 'origin', 'status', 'enqueue_at_front', 'rate_limit_key')
+    local origin, status, enqueue_at_front, job_limit_key = fields[1], fields[2], fields[3], fields[4]
+    -- A waiting job can expire and its id be reused under a different rate limit.
+    if origin and status == 'rate_limited' and (not job_limit_key or job_limit_key == rate_limit_key) then
         redis.call('ZADD', KEYS[1], timestamp, job_id)
         if enqueue_at_front == '1' then
             redis.call('LPUSH', queue_key_prefix .. origin, job_id)
@@ -66,16 +67,16 @@ end
 return promoted
 """
 
-# Release = remove the completed job from allowed (ARGV[6]) then run the acquire script.
-# ARGV: concurrency, timestamp, enqueued_at, queue_key_prefix, job_key_prefix, completed_job_id
-RELEASE_AND_ENQUEUE_SCRIPT = "redis.call('ZREM', KEYS[1], ARGV[6])\n" + ACQUIRE_AND_ENQUEUE_SCRIPT
+# Release = remove the completed job from allowed (ARGV[7]) then run the acquire script.
+# ARGV: concurrency, timestamp, enqueued_at, queue_key_prefix, job_key_prefix, rate_limit_key, completed_job_id
+RELEASE_AND_ENQUEUE_SCRIPT = "redis.call('ZREM', KEYS[1], ARGV[7])\n" + ACQUIRE_AND_ENQUEUE_SCRIPT
 
 # Like RELEASE_AND_ENQUEUE_SCRIPT, but for callers that don't own the job's outcome (cleanup,
 # cancel and delete). If the job's status is queued or started, or it has a live (unexpired)
 # execution, e.g. it was canceled or deleted while its horse runs, its slot is not released.
 # If it holds no slot, nothing is promoted either. Both cases return an empty list.
 # KEYS: allowed_key, rate_limited_key, job_key, executions_key
-# ARGV: concurrency, timestamp, enqueued_at, queue_key_prefix, job_key_prefix, job_id
+# ARGV: concurrency, timestamp, enqueued_at, queue_key_prefix, job_key_prefix, rate_limit_key, job_id
 RELEASE_STALE_AND_ENQUEUE_SCRIPT = (
     """
 local status = redis.call('HGET', KEYS[3], 'status')
@@ -85,7 +86,7 @@ end
 if redis.call('ZCOUNT', KEYS[4], '(' .. ARGV[2], '+inf') > 0 then
     return {}
 end
-if redis.call('ZREM', KEYS[1], ARGV[6]) == 0 then
+if redis.call('ZREM', KEYS[1], ARGV[7]) == 0 then
     return {}
 end
 """
@@ -214,6 +215,7 @@ class RateLimitRegistry:
                 utcformat(enqueued_at),
                 Queue.redis_queue_namespace_prefix,
                 Job.redis_job_namespace_prefix,
+                self.key,
             ],
             client=pipeline,
         )
@@ -241,6 +243,7 @@ class RateLimitRegistry:
                 utcformat(now()),
                 Queue.redis_queue_namespace_prefix,
                 Job.redis_job_namespace_prefix,
+                self.key,
                 job_id,
             ],
         )
@@ -266,6 +269,7 @@ class RateLimitRegistry:
                 utcformat(now()),
                 Queue.redis_queue_namespace_prefix,
                 Job.redis_job_namespace_prefix,
+                self.key,
                 job_id,
             ],
         )
