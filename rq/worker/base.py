@@ -1124,6 +1124,27 @@ class BaseWorker:
             sleep_time=60, daemon=True, exception_handler=self._pubsub_exception_handler
         )
 
+    def get_time_limit(self, job: Job) -> float | None:
+        """Returns the longest time a job and its callbacks may take, `None` if there is no limit.
+
+        Both callbacks count, because the failure callback also runs when the success callback raises.
+
+        Args:
+            job (Job): The Job
+
+        Returns:
+            time_limit (Optional[float]): The time limit in seconds
+        """
+        timeouts = [job.timeout or self.queue_class.DEFAULT_TIMEOUT]
+        if job._success_callback_name:
+            timeouts.append(job.success_callback_timeout)
+        if job._failure_callback_name:
+            timeouts.append(job.failure_callback_timeout)
+        # A negative timeout means no timeout
+        if min(timeouts) < 0:
+            return None
+        return sum(timeouts)
+
     def get_heartbeat_ttl(self, job: Job, working_time: float = 0.0) -> int:
         """Gets the TTL for the next heartbeat.
 
@@ -1134,11 +1155,11 @@ class BaseWorker:
         Returns:
             int: The heartbeat TTL.
         """
-        if job.timeout and job.timeout > 0:
-            remaining_execution_time = job.timeout - working_time
-            return int(min(remaining_execution_time, self.job_monitoring_interval)) + 60
-        else:
+        time_limit = self.get_time_limit(job)
+        if time_limit is None:
             return self.job_monitoring_interval + 60
+        remaining_time = max(time_limit - working_time, 0)
+        return int(min(remaining_time, self.job_monitoring_interval)) + 60
 
     def prepare_execution(self, job: Job) -> Execution:
         """This method is called by the main `Worker` (not the horse) as it prepares for execution.
