@@ -30,7 +30,7 @@ from .defaults import DEFAULT_RESULT_TTL, RQ_KEY_PREFIX
 from .dependency import Dependency
 from .exceptions import DequeueTimeout, NoSuchJobError
 from .intermediate_queue import IntermediateQueue
-from .job import Job, JobStatus
+from .job import Job, JobStatus, check_zstd_support
 from .job_lifecycle import format_exc_info, record_job_failure
 from .logutils import blue, green
 from .rate_limit import RateLimit, RateLimitRegistry
@@ -207,10 +207,13 @@ class Queue:
             death_penalty_class (Type[BaseDeathPenalty, optional): Job class or a string referencing the Job class path.
                 Defaults to UnixSignalDeathPenalty.
             use_zstd (bool, optional): Whether to compress the data of enqueued jobs with Zstandard instead of zlib.
-                All workers must be able to read it. Defaults to False.
+                Requires Python >= 3.14, also for all workers. Defaults to False.
         """
         if not connection:
             raise TypeError("Queue() missing 1 required positional argument: 'connection'")
+        if use_zstd:
+            # Fail here, before an enqueue can add commands to a caller's pipeline
+            check_zstd_support()
         self.connection = connection
         prefix = self.redis_queue_namespace_prefix
         self.name = name

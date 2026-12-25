@@ -1031,6 +1031,12 @@ class TestUniqueJob(RQTestCase):
         Worker([queue], connection=self.connection).work(burst=True)
         self.assertEqual(jobs[0].get_status(), JobStatus.FINISHED)
 
+    @patch('rq.job.zstd', None)
+    def test_use_zstd_unsupported(self):
+        """Queue(use_zstd=True) raises an error when Zstandard is not available."""
+        with self.assertRaises(RuntimeError):
+            Queue(connection=self.connection, use_zstd=True)
+
     def test_enqueue_with_job_class_without_use_zstd(self):
         """Job classes overriding save() or to_dict() without use_zstd work when it is not enabled."""
 

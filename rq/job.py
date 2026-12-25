@@ -63,6 +63,12 @@ JOB_ID_PATTERN = re.compile(r'[A-Za-z0-9_-]+')
 ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
 
 
+def check_zstd_support() -> None:
+    """Raise an error if this process can't write Zstandard data."""
+    if zstd is None:
+        raise RuntimeError('use_zstd=True requires Python >= 3.14 built with Zstandard support')
+
+
 class JobStatus(str, Enum):
     """The Status of Job within its lifecycle at any given time."""
 
@@ -1242,8 +1248,7 @@ class Job:
             return self._unreadable_data
         if not use_zstd:
             return zlib.compress(self.data)
-        if zstd is None:
-            raise RuntimeError('use_zstd=True requires Python >= 3.14 built with Zstandard support')
+        check_zstd_support()
         return zstd.compress(self.data)
 
     def _serialize_meta(self) -> bytes:
