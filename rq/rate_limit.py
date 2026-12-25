@@ -92,6 +92,13 @@ end
     + ACQUIRE_AND_ENQUEUE_SCRIPT
 )
 
+REMOVE_STALE_WAITING_JOB_SCRIPT = """
+local job = redis.call('HMGET', KEYS[2], 'origin', 'status')
+if not job[1] or job[2] ~= 'rate_limited' then
+    return redis.call('ZREM', KEYS[1], ARGV[1])
+end
+return 0
+"""
 
 # Lua: if both allowed and rate_limited sets are empty, drop the key from rq:rl-keys
 # and delete the config hash and sorted sets. Returns 1 if cleaned up, 0 if not empty.
@@ -125,6 +132,7 @@ class RateLimitRegistry:
         self._release_script = connection.register_script(RELEASE_AND_ENQUEUE_SCRIPT)
         self._release_stale_script = connection.register_script(RELEASE_STALE_AND_ENQUEUE_SCRIPT)
         self._cleanup_script = connection.register_script(CLEANUP_REGISTRY_SCRIPT)
+        self._remove_stale_waiting_jobs_script = connection.register_script(REMOVE_STALE_WAITING_JOB_SCRIPT)
 
     def register(self, concurrency: int, pipeline: Pipeline) -> None:
         """Register this rate limit key and persist its config."""
@@ -320,15 +328,34 @@ class RateLimitRegistry:
                 # The status read above may be stale by now; the script re-checks it.
                 self.release_stale_and_enqueue(job_id)
 
+    def _remove_stale_waiting_jobs(self) -> None:
+        """Remove obsolete waiting-job references."""
+        cursor = 0
+        while True:
+            cursor, entries = self.connection.zscan(self.rate_limited_key, cursor=cursor, count=100)
+            with self.connection.pipeline(transaction=False) as pipeline:
+                for job_id, _ in entries:
+                    job_id = as_text(job_id)
+                    self._remove_stale_waiting_jobs_script(
+                        keys=[self.rate_limited_key, Job.key_for(job_id)],
+                        args=[job_id],
+                        client=pipeline,
+                    )
+                pipeline.execute()
+
+            if cursor == 0:
+                break
+
     def cleanup(self) -> None:
-        """Free stale allowed slots, fill free slots with waiting jobs, then remove the
-        registry if both allowed and rate_limited are empty.
+        """Free stale allowed slots, remove stale waiting entries, fill free
+        slots with waiting jobs, then remove the registry if both sets are empty.
 
         Called during periodic maintenance to handle cases where jobs are stuck
         in rate_limited (e.g., worker crashed before releasing capacity) or where a
         job left the allowed set holding a slot it should have released.
         """
         self._release_stale_allowed_jobs()
+        self._remove_stale_waiting_jobs()
 
         if self.concurrency and self.acquire_and_enqueue(self.concurrency):
             return
