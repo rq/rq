@@ -1,6 +1,11 @@
 import tempfile
+import threading
 import time
 from datetime import timedelta
+
+from redis import ConnectionPool, Redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry as RedisRetry
 
 from rq.defaults import DEFAULT_FAILURE_TTL, UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
 from rq.executions import prepare_execution
@@ -403,3 +408,43 @@ class TestResult(RQTestCase):
         Result.create(job, Result.Type.SUCCESSFUL, ttl=10, return_value=2)
         result_blocking = Result.fetch_latest(job, timeout=1)
         self.assertEqual(result_blocking.return_value, 2)
+
+    def _connection_with_socket_timeout(self, socket_timeout):
+        # Without retries, so redis-py does not resend a timed out XREAD on rq's behalf.
+        kwargs = {
+            **self.connection.connection_pool.connection_kwargs,
+            'socket_timeout': socket_timeout,
+            'retry': RedisRetry(NoBackoff(), 0),
+        }
+        connection = Redis(connection_pool=ConnectionPool(**kwargs))
+        self.addCleanup(connection.connection_pool.disconnect)
+        return connection
+
+    def test_blocking_results_longer_than_socket_timeout(self):
+        """Blocking for longer than the socket timeout returns None at the timeout.
+
+        Regression test for https://github.com/rq/rq/issues/2675: a single XREAD
+        blocked past the socket timeout and raised redis.exceptions.TimeoutError.
+        """
+        connection = self._connection_with_socket_timeout(1)
+        job = Queue(connection=connection).enqueue(say_hello)
+
+        started_at = time.monotonic()
+        self.assertIsNone(Result.fetch_latest(job, timeout=2))
+        self.assertGreaterEqual(time.monotonic() - started_at, 2)
+
+    def test_blocking_results_arrive_after_socket_timeout(self):
+        """A result that arrives later than the socket timeout is still returned."""
+        connection = self._connection_with_socket_timeout(1)
+        job = Queue(connection=connection).enqueue(say_hello)
+        timer = threading.Timer(1.5, Result.create, args=(job, Result.Type.SUCCESSFUL, 10), kwargs={'return_value': 1})
+        timer.start()
+        self.addCleanup(timer.cancel)
+
+        started_at = time.monotonic()
+        result = Result.fetch_latest(job, timeout=5)
+        blocked_for = time.monotonic() - started_at
+
+        self.assertEqual(result.return_value, 1)
+        self.assertGreaterEqual(blocked_for, 1.5)
+        self.assertLess(blocked_for, 5)
