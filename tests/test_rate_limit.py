@@ -330,6 +330,36 @@ class TestRateLimitRegistry(RQTestCase):
         self.assertIn(queued_job.id, allowed_ids)
         self.assertIn(started_job.id, allowed_ids)
 
+    def test_cleanup_removes_stale_waiting_entries(self):
+        """Cleanup removes obsolete references and preserves valid waiting jobs."""
+        registry = self.rate_limit_registry
+        queued_job = self._make_job(status=JobStatus.QUEUED)
+        started_job = self._make_job(status=JobStatus.STARTED)
+
+        self.connection.zadd(
+            registry.allowed_key,
+            {queued_job.id: 1, started_job.id: 2},
+        )
+
+        first = self._make_job(status=JobStatus.RATE_LIMITED)
+        second = self._make_job(status=JobStatus.RATE_LIMITED)
+
+        self._add_to_rate_limited(first.id, timestamp=1)
+        self._add_to_rate_limited(second.id, timestamp=2)
+        self._add_to_rate_limited('missing-job', timestamp=3)
+
+        registry.cleanup()
+        registry.cleanup()
+
+        self.assertEqual(
+            registry.get_rate_limited_job_ids(),
+            [first.id, second.id],
+        )
+        self.assertEqual(
+            registry.get_allowed_job_ids(),
+            [queued_job.id, started_job.id],
+        )
+
     def test_cleanup_promotes_rate_limited_after_releasing_stale_allowed(self):
         """Freeing a stale allowed slot makes room to promote a rate_limited job."""
         registry = RateLimitRegistry(key='solo', connection=self.connection)
