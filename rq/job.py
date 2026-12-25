@@ -226,6 +226,9 @@ class Job:
         # is enqueued with retry=Retry(...) via queue.enqueue(). Decremented each time
         # the job raises an exception and is retried via job.retry().
         self.retries_left: int | None = None
+        # The retry.max the job was enqueued with. Combined with retries_left it gives the
+        # number of retries already performed, which is the index into retry_intervals.
+        self.retry_max: int | None = None
         # Tracks how many retries have been performed for return-based retry.
         # Incremented each time a job returns a Retry object as its result and is
         # retried via handle_job_retry() / _handle_retry_result().
@@ -388,6 +391,7 @@ class Job:
 
         if retry is not None:
             job.retries_left = retry.max
+            job.retry_max = retry.max
             job.enqueue_at_front_on_retry = retry.enqueue_at_front
             job.retry_intervals = retry.intervals
 
@@ -1053,6 +1057,7 @@ class Job:
 
         self.number_of_retries = int(obj['number_of_retries']) if obj.get('number_of_retries') else None
         self.retries_left = int(obj['retries_left']) if obj.get('retries_left') else None
+        self.retry_max = int(obj['retry_max']) if obj.get('retry_max') else None
         if obj.get('retry_intervals'):
             self.retry_intervals = json.loads(obj['retry_intervals'].decode())
         if obj.get('enqueue_at_front_on_retry'):
@@ -1118,6 +1123,8 @@ class Job:
 
         if self.retries_left is not None:
             obj['retries_left'] = self.retries_left
+        if self.retry_max is not None:
+            obj['retry_max'] = self.retry_max
         if self.retry_intervals is not None:
             obj['retry_intervals'] = json.dumps(self.retry_intervals)
         if self.enqueue_at_front_on_retry:
@@ -1762,18 +1769,25 @@ class Job:
 
     def get_retry_interval(self) -> int:
         """Returns the desired retry interval.
-        If number of retries is bigger than length of intervals, the first
-        value in the list will be used multiple times.
+
+        The interval list is consumed from the front: the first retry waits for the first
+        interval, and once the list is exhausted its last value is reused. This is the same
+        order `Retry.get_interval()` uses for jobs that return a `Retry`, so both ways of
+        retrying a job now wait for the same intervals.
+
+        Jobs enqueued before `retry_max` was stored fall back to the previous behaviour,
+        which aligned the list to the number of retries left.
 
         Returns:
             retry_interval (int): The desired retry interval
         """
         if self.retry_intervals is None:
             return 0
-        number_of_intervals = len(self.retry_intervals)
         assert self.retries_left
-        index = max(number_of_intervals - self.retries_left, 0)
-        return self.retry_intervals[index]
+        if self.retry_max is None:
+            index = max(len(self.retry_intervals) - self.retries_left, 0)
+            return self.retry_intervals[index]
+        return Retry.get_interval(self.retry_max - self.retries_left, self.retry_intervals)
 
     @property
     def should_retry(self) -> bool:
@@ -1961,7 +1975,7 @@ class Retry:
         """Returns the appropriate retry interval based on retry count and intervals.
         If intervals is an integer, returns that value directly.
         If intervals is a list and retry count is bigger than length of intervals,
-        the first value in the list will be used.
+        the last value in the list will be used.
 
         Args:
             count (int): The current retry count
