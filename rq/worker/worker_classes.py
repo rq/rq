@@ -305,7 +305,8 @@ class SimpleWorker(BaseWorker):
         """
         time_limit = self.get_time_limit(job)
         if time_limit is None:
-            return DEFAULT_WORKER_TTL
+            # The job itself can still have a timeout when only a callback has none
+            return max(DEFAULT_WORKER_TTL, int(job.timeout or 0) + 60)
         return int(time_limit) + 60
 
 

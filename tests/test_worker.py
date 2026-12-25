@@ -506,6 +506,8 @@ class TestWorker(RQTestCase):
         job = queue.enqueue(say_hello, job_timeout=100, on_success=Callback(say_hello, timeout=-1))
         self.assertEqual(worker.get_heartbeat_ttl(job, working_time=700), worker.job_monitoring_interval + 60)
         self.assertEqual(simple_worker.get_heartbeat_ttl(job), DEFAULT_WORKER_TTL)
+        job.timeout = 1000
+        self.assertEqual(simple_worker.get_heartbeat_ttl(job), 1060)
 
     def test_monitor_work_horse_allows_time_for_callbacks(self):
         """The work horse is only killed after the timeouts of the job and its callbacks have passed"""
