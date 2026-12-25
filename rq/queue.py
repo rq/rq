@@ -1439,7 +1439,7 @@ class Queue:
 
         Args:
             job (Job): The job to enqueue and execute
-            pipeline (Optional[Pipeline], optional): The Redis pipeline to use. Defaults to None.
+            pipeline (Optional[Pipeline], optional): Ignored, the job is saved before it runs. Defaults to None.
             unique (bool, optional): If True, raises DuplicateJobError if a job with the same ID exists.
                 Defaults to False.
 
@@ -1455,13 +1455,12 @@ class Queue:
             # Use atomic Lua script for unique check and save (without pushing to queue)
             save_unique_job(self.connection, self.key, job, enqueue=False)
         else:
-            pipe = pipeline if pipeline is not None else self.connection.pipeline()
-
-            if is_deferred:
-                self.deferred_job_registry.remove(job, pipeline=pipe)
-            self._persist_job(job, pipe)
-
-            if pipeline is None:
+            # Don't save on the caller's pipeline: it executes after the job has run,
+            # so it would overwrite the job's outcome with the queued status.
+            with self.connection.pipeline() as pipe:
+                if is_deferred:
+                    self.deferred_job_registry.remove(job, pipeline=pipe)
+                self._persist_job(job, pipe)
                 pipe.execute()
 
         job = self.run_sync(job)
