@@ -957,8 +957,8 @@ class TestStartedJobRegistry(RQTestCase):
 
         self.assertEqual(self.connection.get(self.registry.cleanup_lock_key), b'other-owner')
 
-    def test_expired_cleanup_does_not_allow_overlapping_retry(self):
-        """An expired cleanup finishing does not break the active holder's lock and cause a double retry."""
+    def test_expired_cleanup_exit_preserves_next_holders_lock(self):
+        """An expired cleanup exiting does not remove the active holder's lock and let a third caller retry."""
         job = Job.create(
             say_hello, connection=self.connection, origin=self.queue.name, status=JobStatus.STARTED, retry=Retry(max=2)
         )
