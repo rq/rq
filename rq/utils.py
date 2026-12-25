@@ -345,6 +345,11 @@ _TIMESTAMP_FORMAT = '%Y-%m-%dT%H:%M:%S.%fZ'
 
 
 def utcformat(dt: datetime.datetime) -> str:
+    if dt.tzinfo is not None:
+        # The format ends in "Z", so convert aware datetimes to UTC first
+        # instead of labelling their local wall time as UTC. Naive
+        # datetimes are assumed to already be UTC.
+        dt = dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
     return dt.strftime(as_text(_TIMESTAMP_FORMAT))
 
 
