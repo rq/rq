@@ -18,7 +18,7 @@ import psutil
 import pytest
 import redis.exceptions
 
-from rq import Queue, SimpleWorker, Worker
+from rq import Callback, Queue, SimpleWorker, Worker
 from rq.connections import get_connection_kwargs
 from rq.defaults import DEFAULT_MAINTENANCE_TASK_INTERVAL, DEFAULT_WORKER_TTL
 from rq.job import Job, JobStatus, Retry
@@ -26,6 +26,7 @@ from rq.registry import FailedJobRegistry, FinishedJobRegistry, StartedJobRegist
 from rq.results import Result
 from rq.serializers import JSONSerializer
 from rq.suspension import resume, suspend
+from rq.timeouts import HorseMonitorTimeoutException
 from rq.utils import as_text, now
 from rq.version import VERSION
 from rq.worker import HerokuWorker, RandomWorker, RoundRobinWorker, WorkerStatus
@@ -482,6 +483,48 @@ class TestWorker(RQTestCase):
         job.timeout = None
         self.assertEqual(worker.get_heartbeat_ttl(job, working_time=0), worker.job_monitoring_interval + 60)
         self.assertEqual(worker.get_heartbeat_ttl(job, working_time=95), worker.job_monitoring_interval + 60)
+
+    def test_get_heartbeat_ttl_includes_callbacks(self):
+        """The heartbeat TTL stays positive while callbacks run after the job's own timeout"""
+        queue = Queue(connection=self.connection)
+        worker = Worker([queue], connection=self.connection)
+        job = queue.enqueue(
+            say_hello,
+            job_timeout=100,
+            on_success=Callback(say_hello, timeout=200),
+            on_failure=Callback(say_hello, timeout=300),
+        )
+
+        self.assertEqual(worker.get_heartbeat_ttl(job, working_time=500), worker.job_monitoring_interval + 60)
+        self.assertEqual(worker.get_heartbeat_ttl(job, working_time=595), 65)
+        self.assertEqual(worker.get_heartbeat_ttl(job, working_time=700), 60)
+        # SimpleWorker sends no heartbeats while it is working
+        simple_worker = SimpleWorker([queue], connection=self.connection)
+        self.assertEqual(simple_worker.get_heartbeat_ttl(job), 660)
+
+        # Callbacks without a timeout
+        job = queue.enqueue(say_hello, job_timeout=100, on_success=Callback(say_hello, timeout=-1))
+        self.assertEqual(worker.get_heartbeat_ttl(job, working_time=700), worker.job_monitoring_interval + 60)
+        self.assertEqual(simple_worker.get_heartbeat_ttl(job), DEFAULT_WORKER_TTL)
+
+    def test_monitor_work_horse_allows_time_for_callbacks(self):
+        """The work horse is only killed after the timeouts of the job and its callbacks have passed"""
+        queue = Queue(connection=self.connection)
+        worker = Worker([queue], connection=self.connection)
+        worker.register_birth()
+        job = queue.enqueue(say_hello, job_timeout=100, on_success=Callback(say_hello, timeout=200))
+        execution = worker.prepare_execution(job)
+
+        for working_time, is_killed in [(350, False), (370, True)]:
+            started_at = now()
+            checked_at = started_at + timedelta(seconds=working_time)
+            with (
+                mock.patch.object(worker, 'wait_for_horse', side_effect=[HorseMonitorTimeoutException, (1, 0, None)]),
+                mock.patch.object(worker, 'kill_horse') as kill_horse,
+                mock.patch('rq.worker.worker_classes.now', side_effect=[started_at, checked_at, checked_at]),
+            ):
+                worker.monitor_work_horse(job, queue, execution)
+            self.assertEqual(kill_horse.called, is_killed)
 
     def test_maintain_heartbeats(self):
         """worker.maintain_heartbeats() shouldn't create new job keys"""

@@ -98,7 +98,8 @@ class Worker(BaseWorker):
                 working_time = (now() - job.started_at).total_seconds()
 
                 # Kill the job from this side if something is really wrong (interpreter lock/etc).
-                if job.timeout != -1 and working_time > (job.timeout + 60):  # type: ignore
+                time_limit = self.get_time_limit(job)
+                if time_limit is not None and working_time > time_limit + 60:
                     self.heartbeat(self.job_monitoring_interval + 60)
                     self.kill_horse()
                     self.wait_for_horse()
@@ -302,10 +303,10 @@ class SimpleWorker(BaseWorker):
         Returns:
             ttl (int): TTL
         """
-        if job.timeout == -1:
+        time_limit = self.get_time_limit(job)
+        if time_limit is None:
             return DEFAULT_WORKER_TTL
-        else:
-            return int(job.timeout or DEFAULT_WORKER_TTL) + 60
+        return int(time_limit) + 60
 
 
 class HerokuWorker(Worker):
