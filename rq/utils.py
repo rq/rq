@@ -516,8 +516,8 @@ def split_list(a_list: Sequence[_T], segment_size: int) -> Generator[Sequence[_T
 def missing_keys(connection: Redis, keys: Sequence[str]) -> list[str]:
     """Returns the keys that do not exist in Redis.
 
-    One multi key EXISTS covers the common case where every key is alive.
-    Only when some are missing is each key checked on its own.
+    A single EXISTS covers both the all-present and all-missing cases.
+    Only a mix of present and missing keys needs individual checks.
 
     Args:
         connection (Redis): The Redis connection
@@ -526,8 +526,13 @@ def missing_keys(connection: Redis, keys: Sequence[str]) -> list[str]:
     Returns:
         list: The keys that do not exist
     """
-    if not keys or connection.exists(*keys) == len(keys):
+    if not keys:
         return []
+    count = connection.exists(*keys)
+    if count == len(keys):
+        return []
+    if count == 0:
+        return list(keys)
     with connection.pipeline() as pipeline:
         for key in keys:
             pipeline.exists(key)
