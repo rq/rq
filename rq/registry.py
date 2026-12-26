@@ -6,6 +6,7 @@ import warnings
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
+from uuid import uuid4
 
 from redis.exceptions import WatchError
 
@@ -19,6 +20,7 @@ from .job import Job, JobStatus
 from .job_lifecycle import call_exception_handlers, record_job_failure
 from .queue import Queue
 from .rate_limit import RateLimitRegistry, release_slot
+from .scripts import release_lock
 from .timeouts import BaseDeathPenalty, UnixSignalDeathPenalty
 from .utils import as_text, backend_class, current_timestamp, now, parse_composite_key
 
@@ -290,7 +292,8 @@ class StartedJobRegistry(BaseRegistry):
 
         # Two overlapping cleanups would both retry or fail the same job, so only one runs at a time.
         # The TTL only matters if this process dies before releasing; it leaves room for slow failure callbacks.
-        if not self.connection.set(self.cleanup_lock_key, 1, nx=True, ex=300):
+        lock_token = uuid4().hex
+        if not self.connection.set(self.cleanup_lock_key, lock_token, nx=True, ex=300):
             return
 
         try:
@@ -355,7 +358,7 @@ class StartedJobRegistry(BaseRegistry):
             for job in processed_jobs:
                 release_slot(job)
         finally:
-            self.connection.delete(self.cleanup_lock_key)
+            release_lock(self.connection, self.cleanup_lock_key, lock_token)
 
     def add_execution(self, execution: Execution, pipeline: Pipeline, ttl: int = 0, xx: bool = False) -> int:
         """Adds an execution to a registry with expiry time of now + ttl, unless it's -1 which is set to +inf

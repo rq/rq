@@ -1,4 +1,5 @@
 import math
+import threading
 from datetime import timedelta
 from unittest import mock
 from unittest.mock import ANY
@@ -942,6 +943,74 @@ class TestStartedJobRegistry(RQTestCase):
 
         self.assertEqual(self.queue.get_job_ids(), [job.id])
         self.assertEqual(Job.fetch(job.id, connection=self.connection).retries_left, 0)
+        self.assertFalse(self.connection.exists(self.registry.cleanup_lock_key))
+
+    def test_cleanup_does_not_release_lock_owned_by_another_caller(self):
+        """An expired cleanup does not delete a lock acquired by a later caller."""
+
+        def replace_lock_during_cleanup(*args, **kwargs):
+            self.connection.set(self.registry.cleanup_lock_key, 'other-owner', ex=300)
+            return []
+
+        with mock.patch.object(self.registry, 'get_expired_job_ids', side_effect=replace_lock_during_cleanup):
+            self.registry.cleanup()
+
+        self.assertEqual(self.connection.get(self.registry.cleanup_lock_key), b'other-owner')
+
+    def test_expired_cleanup_exit_preserves_next_holders_lock(self):
+        """An expired cleanup exiting does not remove the active holder's lock and let a third caller retry."""
+        job = Job.create(
+            say_hello, connection=self.connection, origin=self.queue.name, status=JobStatus.STARTED, retry=Retry(max=2)
+        )
+        job.save()
+        self.connection.zadd(self.registry.key, {f'{job.id}:execution_id': 1})
+
+        first_registry = StartedJobRegistry(connection=self.connection)
+        second_registry = StartedJobRegistry(connection=self.connection)
+        third_registry = StartedJobRegistry(connection=self.connection)
+
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        first_errors = []
+
+        def pause_first_cleanup(*args, **kwargs):
+            first_entered.set()
+            assert release_first.wait(timeout=5)
+            return []
+
+        def run_first_cleanup():
+            try:
+                with mock.patch.object(first_registry, 'get_expired_job_ids', side_effect=pause_first_cleanup):
+                    first_registry.cleanup()
+            except Exception as exc:
+                first_errors.append(exc)
+
+        first_thread = threading.Thread(target=run_first_cleanup)
+        first_thread.start()
+        self.assertTrue(first_entered.wait(timeout=5))
+
+        self.connection.delete(self.registry.cleanup_lock_key)
+
+        original_fetch = Job.fetch
+        triggered_third = []
+
+        def fetch_with_expired_first_and_third_caller(*args, **kwargs):
+            fetched_job = original_fetch(*args, **kwargs)
+            if not triggered_third:
+                triggered_third.append(True)
+                release_first.set()
+                first_thread.join(timeout=5)
+                third_registry.cleanup()
+            return fetched_job
+
+        with mock.patch.object(Job, 'fetch', side_effect=fetch_with_expired_first_and_third_caller):
+            second_registry.cleanup()
+
+        first_thread.join(timeout=5)
+        self.assertFalse(first_thread.is_alive())
+        self.assertEqual(first_errors, [])
+        self.assertEqual(self.queue.get_job_ids(), [job.id])
+        self.assertEqual(Job.fetch(job.id, connection=self.connection).retries_left, 1)
         self.assertFalse(self.connection.exists(self.registry.cleanup_lock_key))
 
     def test_cleanup_continues_when_failure_callback_raises(self):
