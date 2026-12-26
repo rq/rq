@@ -12,6 +12,7 @@ from rq.exceptions import NoSuchJobError, SchedulerNotFound
 from rq.job import Job, JobStatus, Retry
 from rq.registry import FinishedJobRegistry, ScheduledJobRegistry
 from rq.scheduler import RQScheduler
+from rq.scripts import release_lock
 from rq.serializers import JSONSerializer
 from rq.utils import current_timestamp, utcformat
 from rq.worker import Worker
@@ -449,6 +450,65 @@ class TestScheduler(RQTestCase):
         registry.schedule(job, datetime(2100, 1, 1, tzinfo=timezone.utc))
         scheduler.enqueue_scheduled_jobs()
         self.assertEqual(len(queue), 1)
+
+    def test_scheduler_does_not_enqueue_after_releasing_lock(self):
+        queue = Queue(connection=self.connection)
+        registry = ScheduledJobRegistry(queue=queue)
+        scheduler = RQScheduler([queue], connection=self.connection)
+        replacement = RQScheduler([queue], connection=self.connection)
+
+        self.assertEqual(scheduler.acquire_locks(), {queue.name})
+        scheduler.enqueue_scheduled_jobs()
+        scheduler.release_locks()
+        self.assertEqual(replacement.acquire_locks(), {queue.name})
+
+        job = Job.create('myfunc', connection=self.connection)
+        job.save()
+        registry.schedule(job, datetime(2019, 1, 1, tzinfo=timezone.utc))
+
+        scheduler.enqueue_scheduled_jobs()
+        self.assertEqual(queue.job_ids, [])
+        self.assertEqual(registry.get_job_ids(), [job.id])
+
+        replacement.enqueue_scheduled_jobs()
+        self.assertEqual(queue.job_ids, [job.id])
+
+    def test_release_locks_keeps_only_unreleased_locks_on_redis_error(self):
+        queues = [Queue(name, connection=self.connection) for name in ('first', 'second')]
+        scheduler = RQScheduler(queues, connection=self.connection)
+        scheduler.acquire_locks()
+        scheduler.enqueue_scheduled_jobs()
+
+        # Drop the first lease on Redis, then fail the next release.
+        released = []
+
+        def release_once(connection, key, name):
+            if released:
+                raise redis.ConnectionError('release failed')
+            released.append(key)
+            return release_lock(connection, key, name)
+
+        with mock.patch('rq.scheduler.release_lock', side_effect=release_once):
+            with pytest.raises(redis.ConnectionError, match='release failed'):
+                scheduler.release_locks()
+
+        released_queue = next(queue for queue in queues if scheduler.get_locking_key(queue.name) == released[0])
+        replacement = RQScheduler([released_queue], connection=self.connection)
+        self.assertEqual(replacement.acquire_locks(), {released_queue.name})
+
+        job = Job.create('myfunc', connection=self.connection)
+        job.save()
+        ScheduledJobRegistry(queue=released_queue).schedule(job, datetime(2019, 1, 1, tzinfo=timezone.utc))
+
+        scheduler.enqueue_scheduled_jobs()
+        self.assertEqual(released_queue.job_ids, [])
+
+        scheduler.release_locks()
+        self.assertEqual(scheduler.acquired_locks, set())
+        self.assertTrue(self.connection.exists(released[0]))
+
+        replacement.enqueue_scheduled_jobs()
+        self.assertEqual(released_queue.job_ids, [job.id])
 
     def test_prepare_registries(self):
         """prepare_registries() creates self._scheduled_job_registries"""
