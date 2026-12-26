@@ -16,15 +16,15 @@ def get_registry_key() -> str:
 def add(name: str, connection: Redis | Pipeline, enqueue_timestamp: float | None = None) -> None:
     """Record a cron job name in the registry
 
-    Adding a name that's already registered refreshes its timestamp. Multiple
-    cron jobs may share a name, so duplicates are not an error.
+    Multiple cron jobs may share a name. Keep the latest enqueue timestamp
+    even when their pipelines execute out of order.
 
     Args:
         name: Name of the cron job to record
         connection: Redis connection or pipeline to use
         enqueue_timestamp: When the cron job last enqueued. Defaults to the current time
     """
-    connection.zadd(get_registry_key(), {name: enqueue_timestamp or time.time()})
+    connection.zadd(get_registry_key(), {name: enqueue_timestamp or time.time()}, gt=True)
 
 
 def get_names(connection: Redis, cleanup: bool = True) -> list[str]:

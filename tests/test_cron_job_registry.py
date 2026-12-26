@@ -34,6 +34,15 @@ class TestCronJobRegistry(RQTestCase):
         self.assertEqual(self.connection.zcard(cron_job_registry.get_registry_key()), 1)
         self.assertEqual(self.connection.zscore(cron_job_registry.get_registry_key(), 'job-a'), 200.0)
 
+    def test_delayed_pipeline_keeps_latest_enqueue_time(self):
+        """An older enqueue can reach Redis after a newer one for the same name."""
+        with self.connection.pipeline() as pipeline:
+            cron_job_registry.add('job-a', pipeline, enqueue_timestamp=100.0)
+            cron_job_registry.add('job-a', self.connection, enqueue_timestamp=200.0)
+            pipeline.execute()
+
+        self.assertEqual(self.connection.zscore(cron_job_registry.get_registry_key(), 'job-a'), 200.0)
+
     def test_get_names_orders_by_enqueue_time(self):
         """get_names() returns decoded names ordered oldest enqueue time first"""
         current_time = time.time()
