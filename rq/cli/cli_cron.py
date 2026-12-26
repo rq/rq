@@ -45,7 +45,13 @@ def cron(
         logging.getLogger('rq.cron').info('Logging configured via DICT_CONFIG setting.')
 
     try:
-        cron = CronScheduler(connection=cli_config.connection, logging_level=logging_level)
+        cron = CronScheduler(
+            connection=cli_config.connection,
+            logging_level=logging_level,
+            serializer=options.get('serializer'),
+            job_class=cli_config.job_class,
+            queue_class=cli_config.queue_class,
+        )
         cron.load_config_from_file(config_path)
         cron.start()
     except KeyboardInterrupt:
