@@ -563,14 +563,23 @@ class TestJobDependency(RQTestCase):
         queue = Queue(connection=self.connection)
         key = 'test_job:job_order'
         connection_kwargs = get_connection_kwargs(self.connection)
+
+        # Keep slow_2 busy until B finishes instead of assuming B fits in a 250 ms window.
+        # Each round needs a distinct B job ID because results persist in Redis.
+
         # When there are no dependencies, the two fast jobs ("A" and "B") run in the order enqueued.
         job_slow_1 = queue.enqueue(fixtures.rpush, args=[key, 'slow_1', connection_kwargs, True, 0.5], job_id='slow_1')
-        job_slow_2 = queue.enqueue(fixtures.rpush, args=[key, 'slow_2', connection_kwargs, True, 0.75], job_id='slow_2')
+        job_slow_2 = queue.enqueue(
+            fixtures.rpush,
+            args=[key, 'slow_2', connection_kwargs, True],
+            kwargs={'wait_for_job': 'independent-b'},
+            job_id='slow_2',
+        )
         job_A = queue.enqueue(fixtures.rpush, args=[key, 'A', connection_kwargs, True])
-        job_B = queue.enqueue(fixtures.rpush, args=[key, 'B', connection_kwargs, True])
+        job_B = queue.enqueue(fixtures.rpush, args=[key, 'B', connection_kwargs, True], job_id='independent-b')
         fixtures.burst_two_workers(queue, connection=self.connection)
         time.sleep(1)
-        jobs_completed = [v.decode() for v in self.connection.lrange(key, 0, 3)]
+        jobs_completed = [v.decode() for v in self.connection.lrange(key, 0, -1)]
         self.assertEqual(queue.count, 0)
         self.assertTrue(all(job.is_finished for job in [job_slow_1, job_slow_2, job_A, job_B]))
         self.assertEqual(jobs_completed, ['slow_1:w1', 'A:w1', 'B:w1', 'slow_2:w2'])
@@ -580,14 +589,21 @@ class TestJobDependency(RQTestCase):
         # the two. Job "B" should be completed before job "A".
         # There is no clear requirement on which worker should take job "A", so we stay silent on that.
         job_slow_1 = queue.enqueue(fixtures.rpush, args=[key, 'slow_1', connection_kwargs, True, 0.5], job_id='slow_1')
-        job_slow_2 = queue.enqueue(fixtures.rpush, args=[key, 'slow_2', connection_kwargs, True, 0.75], job_id='slow_2')
+        job_slow_2 = queue.enqueue(
+            fixtures.rpush,
+            args=[key, 'slow_2', connection_kwargs, True],
+            kwargs={'wait_for_job': 'dependent-b'},
+            job_id='slow_2',
+        )
         job_A = queue.enqueue(
             fixtures.rpush, args=[key, 'A', connection_kwargs, False], depends_on=['slow_1', 'slow_2']
         )
-        job_B = queue.enqueue(fixtures.rpush, args=[key, 'B', connection_kwargs, True], depends_on=['slow_1'])
+        job_B = queue.enqueue(
+            fixtures.rpush, args=[key, 'B', connection_kwargs, True], job_id='dependent-b', depends_on=['slow_1']
+        )
         fixtures.burst_two_workers(queue, connection=self.connection)
         time.sleep(1)
-        jobs_completed = [v.decode() for v in self.connection.lrange(key, 0, 3)]
+        jobs_completed = [v.decode() for v in self.connection.lrange(key, 0, -1)]
         self.assertEqual(queue.count, 0)
         self.assertTrue(all(job.is_finished for job in [job_slow_1, job_slow_2, job_A, job_B]))
         self.assertEqual(jobs_completed, ['slow_1:w1', 'B:w1', 'slow_2:w2', 'A'])

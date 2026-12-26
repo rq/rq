@@ -1,5 +1,7 @@
 from multiprocessing import Process
 
+from redis.exceptions import WatchError
+
 from rq import Queue, SimpleWorker, Worker
 from rq.connections import get_connection_kwargs
 from rq.job import Dependency, Job, JobStatus
@@ -129,6 +131,41 @@ class TestDependencies(RQTestCase):
         w.work(burst=True, max_jobs=1)
 
         self.assertEqual(q.job_ids, ['fake_job_id_2', 'fake_job_id_1'])
+
+    def test_requeuing_failed_parent_does_not_rerun_finished_dependent(self):
+        q = Queue(connection=self.connection)
+        worker = SimpleWorker([q], connection=self.connection)
+        first = q.enqueue(div_by_zero)
+        second = q.enqueue(say_hello)
+        child = q.enqueue(say_hello, depends_on=Dependency([first, second], allow_failure=True))
+
+        worker.work(burst=True)
+        self.assertEqual(first.get_status(), JobStatus.FAILED)
+        self.assertEqual(child.get_status(), JobStatus.FINISHED)
+
+        first.requeue()
+        worker.work(burst=True)
+        self.assertEqual(len(first.results()), 2)
+        self.assertEqual(len(child.results()), 1)
+
+    def test_concurrent_parents_cannot_both_promote_dependent(self):
+        q = Queue(connection=self.connection)
+        first = q.enqueue(say_hello)
+        second = q.enqueue(say_hello)
+        child = q.enqueue(say_hello, depends_on=[first, second])
+        first.set_status(JobStatus.FINISHED)
+        second.set_status(JobStatus.FINISHED)
+
+        with self.connection.pipeline() as pipe:
+            pipe.watch(first.dependents_key)
+            q.move_dependents_to_ready(first, pipeline=pipe)
+            q.enqueue_dependents(second)
+            with self.assertRaises(WatchError):
+                pipe.execute()
+
+        q.enqueue_dependents(first)
+        self.assertEqual(q.job_ids.count(child.id), 1)
+        self.assertEqual(child.get_status(), JobStatus.QUEUED)
 
     def test_multiple_jobs_with_dependencies(self):
         """Enqueue dependent jobs only when appropriate"""
