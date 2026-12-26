@@ -637,6 +637,7 @@ class Queue:
 
         if retry:
             job.retries_left = retry.max
+            job.retry_max = retry.max
             job.retry_intervals = retry.intervals
             job.enqueue_at_front_on_retry = retry.enqueue_at_front
 
