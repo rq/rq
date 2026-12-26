@@ -31,6 +31,16 @@ class CustomJob(Job):
     """A custom job class just to test it"""
 
 
+def test_remove_by_id_deletes_custom_job():
+    registry = BaseRegistry(connection=mock.Mock(), job_class=CustomJob, serializer=JSONSerializer)
+    pipeline = mock.Mock()
+    with mock.patch.object(CustomJob, 'fetch') as fetch:
+        registry.remove('job-id', pipeline=pipeline, delete_job=True)
+
+    fetch.assert_called_once_with('job-id', connection=registry.connection, serializer=JSONSerializer)
+    fetch.return_value.delete.assert_called_once_with()
+
+
 class TestRegistry(RQTestCase):
     """Test all the BaseRegistry functionality"""
 
