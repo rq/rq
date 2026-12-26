@@ -1199,6 +1199,9 @@ class Job:
 
         mapping = self.to_dict(include_meta=include_meta, include_result=include_result)
         connection.hset(key, mapping=mapping)
+        if include_meta and 'meta' not in mapping:
+            # to_dict() leaves out empty meta, so drop any meta saved earlier
+            connection.hdel(key, 'meta')
 
     def save_meta(self):
         """Stores job meta from the job instance to the corresponding Redis key."""
