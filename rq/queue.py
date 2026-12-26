@@ -1199,6 +1199,7 @@ class Queue:
             Job: The scheduled job
 
         Raises:
+            ValueError: If unique=True and the job lacks an explicit ID or has dependencies
             ValueError: If the job is rate limited and its class or this queue's class overrides
                 the default key prefix
         """
@@ -1207,9 +1208,8 @@ class Queue:
         self._check_rate_limit_namespace(job)
         registry = ScheduledJobRegistry(queue=self)
 
-        if unique and not job._id:
-            raise ValueError('unique=True requires an explicit job_id')
         if unique:
+            self._check_unique_job(job)
             job._status = JobStatus.SCHEDULED
             # Atomic: check uniqueness, save job, add to scheduled registry, register queue
             schedule_unique_job(self.connection, self.key, registry.key, job, datetime)
@@ -1254,18 +1254,16 @@ class Queue:
             Job: The enqueued job
 
         Raises:
-            ValueError: If unique=True and job has dependencies
+            ValueError: If unique=True and the job lacks an explicit ID, has dependencies or is rate limited
             ValueError: If the job is rate limited and its class or this queue's class overrides
                 the default key prefix
             ValueError: If the job is rate limited and a pipeline is given
         """
         self._check_rate_limit_namespace(job)
-        if unique and not job._id:
-            raise ValueError('unique=True requires an explicit job_id')
-        if unique and job._dependency_ids:
-            raise ValueError('unique=True is not supported with job dependencies')
-        if unique and job.has_rate_limit:
-            raise ValueError('unique=True is not supported with rate-limited jobs')
+        if unique:
+            self._check_unique_job(job)
+            if job.has_rate_limit:
+                raise ValueError('unique=True is not supported with rate-limited jobs')
         if job.has_rate_limit and not self._is_async:
             raise ValueError('rate_limit is not supported on synchronous queues (is_async=False)')
         # Promotion would run inside the caller's pipeline, so a later save of the returned
@@ -1288,6 +1286,13 @@ class Queue:
                 return self._enqueue_rate_limited_job(job, pipeline=pipeline, at_front=at_front)
             return self._enqueue_job(job, pipeline=pipeline, at_front=at_front, unique=unique)
         return job
+
+    @staticmethod
+    def _check_unique_job(job: Job) -> None:
+        if not job._id:
+            raise ValueError('unique=True requires an explicit job_id')
+        if job._dependency_ids:
+            raise ValueError('unique=True is not supported with job dependencies')
 
     def _check_rate_limit_namespace(self, job: Job) -> None:
         """Rejects a rate-limited job whose class or this queue's class overrides the default
