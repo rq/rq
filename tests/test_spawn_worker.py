@@ -151,6 +151,16 @@ class TestWorker(RQTestCase):
         self.assertEqual(worker._serializer_arg, 'json')
         self.assertIs(resolve_serializer(worker._serializer_arg), JSONSerializer)
 
+    def test_horse_uses_serializer_instance(self):
+        """The spawned horse loads the job with the serializer instance that the worker was given."""
+        serializer = JSONSerializer()
+        queue = Queue('foo', connection=self.connection, serializer=serializer)
+        job = queue.enqueue(say_hello, name='Frank')
+
+        SpawnWorker([queue], serializer=serializer).work(burst=True)
+
+        self.assertEqual(job.return_value(), 'Hi there, Frank!')
+
     def test_invalid_job_id_is_rejected_before_spawn(self):
         queue = Queue('foo', connection=self.connection)
 
@@ -233,6 +243,14 @@ class TestWorker(RQTestCase):
         queue = Queue('foo', connection=self.connection)
         queue.enqueue(say_hello)
         worker = SpawnWorker([queue], exception_handlers=[handler])
+
+        with self.assertRaises(ValueError):
+            worker.work(burst=True)
+        self.assertEqual(queue.count, 1)
+
+        serializer = JSONSerializer()
+        serializer.__module__ = '__main__'
+        worker = SpawnWorker([queue], serializer=serializer)
 
         with self.assertRaises(ValueError):
             worker.work(burst=True)

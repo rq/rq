@@ -183,8 +183,10 @@ class BaseWorker:
             self._serializer_arg: str | None = serializer
         elif inspect.ismodule(serializer):
             self._serializer_arg = serializer.__name__
+        elif isinstance(serializer, type):
+            self._serializer_arg = f'{serializer.__module__}.{serializer.__qualname__}'
         else:
-            self._serializer_arg = f'{serializer.__module__}.{serializer.__qualname__}'  # type: ignore[attr-defined]
+            self._serializer_arg = None  # an instance has no import path
         self.serializer = resolve_serializer(serializer)
         self.executions: dict[str, Execution] = {}
         self._executions: list[Execution] = []  # cached result of get_current_executions()

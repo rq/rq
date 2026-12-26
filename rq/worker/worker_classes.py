@@ -189,7 +189,14 @@ class SpawnWorker(Worker):
         date_format: str = DEFAULT_LOGGING_DATE_FORMAT,
         log_format: str = DEFAULT_LOGGING_FORMAT,
     ):
-        for obj in (type(self), self.job_class, self.queue_class, self.death_penalty_class, *self._exc_handlers):
+        for obj in (
+            type(self),
+            self.job_class,
+            self.queue_class,
+            self.death_penalty_class,
+            self.serializer,
+            *self._exc_handlers,
+        ):
             if getattr(obj, '__module__', None) == '__main__':
                 raise ValueError(
                     f'SpawnWorker cannot use {obj!r}: objects defined in __main__ are not importable by the work horse'
@@ -200,6 +207,8 @@ class SpawnWorker(Worker):
 
     def _dump_worker_config(self) -> bytes:
         """Serialize the worker class and supported horse settings for this job."""
+        # The horse imports a serializer from its path, only an instance has to be pickled
+        serializer = {} if self._serializer_arg else {'serializer': self.serializer}
         return pickle.dumps(
             (
                 type(self),
@@ -213,6 +222,7 @@ class SpawnWorker(Worker):
                     'log_job_description': self.log_job_description,
                     'log_result_lifespan': self.log_result_lifespan,
                     'disable_default_exception_handler': self.disable_default_exception_handler,
+                    **serializer,
                 },
             )
         )
