@@ -21,6 +21,7 @@ _R = TypeVar('_R')
 class _JobFunction(Protocol[_F]):
     # Keep the full callable type, including overloads, until a method binds to an instance.
     __call__: _F
+    __name__: str
 
     @overload
     def __get__(self, instance: None, owner: type) -> _JobFunction[_F]: ...
