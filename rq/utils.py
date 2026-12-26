@@ -580,8 +580,11 @@ def get_call_string(
 
 
 def parse_names(queues_or_names: Iterable[str | Queue]) -> list[str]:
-    """Given a iterable  of strings or queues, returns queue names"""
+    """Return queue names, treating a single string as one name."""
     from .queue import Queue
+
+    if isinstance(queues_or_names, str):
+        return [queues_or_names]
 
     names = []
     for queue_or_name in queues_or_names:
