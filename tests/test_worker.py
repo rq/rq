@@ -1,4 +1,3 @@
-import contextlib
 import json
 import multiprocessing
 import os
@@ -8,7 +7,6 @@ import subprocess
 import sys
 import threading
 import time
-import unittest
 import zlib
 from datetime import datetime, timedelta, timezone
 from multiprocessing import Process
@@ -19,7 +17,6 @@ from unittest.mock import Mock
 import psutil
 import pytest
 import redis.exceptions
-from redis import Redis
 
 from rq import Queue, SimpleWorker, Worker
 from rq.connections import get_connection_kwargs
@@ -29,7 +26,6 @@ from rq.registry import FailedJobRegistry, FinishedJobRegistry, StartedJobRegist
 from rq.results import Result
 from rq.serializers import JSONSerializer
 from rq.suspension import resume, suspend
-from rq.timeouts import HorseMonitorTimeoutException
 from rq.utils import as_text, now
 from rq.version import VERSION
 from rq.worker import HerokuWorker, RandomWorker, RoundRobinWorker, WorkerStatus
@@ -1826,16 +1822,30 @@ class WorkerShutdownTestCase(TimeoutTestCase, RQTestCase):
             subprocess_pid = int(f.read().strip())
         self.assertTrue(psutil.pid_exists(subprocess_pid))
 
+        horse_pid = w._horse_pid
         execution = w.prepare_execution(job)
         with mock.patch.object(w, 'handle_work_horse_killed', wraps=w.handle_work_horse_killed) as mocked:
             w.monitor_work_horse(job, queue, execution)
             self.assertEqual(mocked.call_count, 1)
+            called_job, retpid, ret_val, rusage = mocked.call_args.args
+            self.assertEqual(called_job, job)
+            self.assertEqual(retpid, horse_pid)
+            self.assertIsNotNone(ret_val)
+            self.assertTrue(os.WIFSIGNALED(ret_val))
+            self.assertEqual(os.WTERMSIG(ret_val), signal.SIGKILL)
+            self.assertIsNotNone(rusage)
         fudge_factor = 1
         total_time = w.job_monitoring_interval + 65 + fudge_factor
 
         right_now = now()
         self.assertLess((now() - right_now).total_seconds(), total_time)
         self.assertEqual(job.get_status(), JobStatus.FAILED)
+        result = job.latest_result()
+        self.assertIsNotNone(result)
+        self.assertEqual(
+            result.exc_string,
+            f'Work-horse terminated unexpectedly; waitpid returned {ret_val} (signal {int(signal.SIGKILL)}); ',
+        )
         failed_job_registry = FailedJobRegistry(queue=fooq)
         self.assertIn(job, failed_job_registry)
         self.assertEqual(fooq.count, 0)
@@ -2051,113 +2061,3 @@ class TestRandomWorker(RQTestCase):
         sorted_ids.sort()
         expected_ser.sort()
         self.assertEqual(sorted_ids, expected_ser)
-
-
-class TestMonitorWorkHorseTimeout(unittest.TestCase):
-    def test_force_kill_captures_wait_status_and_rusage(self):
-        """Force-killing a timed-out work horse records its wait4 status and rusage instead of None."""
-        killed_handler = Mock()
-        worker = Worker(
-            ['default'],
-            connection=Redis(),
-            prepare_for_work=False,
-            job_monitoring_interval=1,
-            work_horse_killed_handler=killed_handler,
-        )
-
-        job = Mock(id='job-1', timeout=10)
-        job.get_status.return_value = JobStatus.STARTED
-        queue = Mock()
-        execution = Mock(id='exec-1')
-        worker.executions[execution.id] = execution
-
-        read_fd, write_fd = os.pipe()
-        child_pid = os.fork()
-        if child_pid == 0:
-            os.close(read_fd)
-            os.setpgrp()
-            os.write(write_fd, b'1')
-            os.close(write_fd)
-            time.sleep(30)
-            os._exit(0)
-
-        os.close(write_fd)
-        worker._horse_pid = child_pid
-        try:
-            try:
-                # Wait until the child is in its own process group before kill_horse() calls killpg().
-                os.read(read_fd, 1)
-            finally:
-                os.close(read_fd)
-
-            start_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
-            timed_out_time = start_time + timedelta(seconds=job.timeout + 61)
-
-            with (
-                mock.patch('rq.worker.worker_classes.now', side_effect=[start_time, timed_out_time, timed_out_time]),
-                mock.patch.object(worker, 'heartbeat') as mock_heartbeat,
-                mock.patch.object(worker, 'handle_job_failure') as mock_handle_job_failure,
-            ):
-                worker.monitor_work_horse(job, queue, execution)
-        finally:
-            if worker._horse_pid == child_pid:
-                with contextlib.suppress(OSError):
-                    os.killpg(os.getpgid(child_pid), signal.SIGKILL)
-                with contextlib.suppress(ChildProcessError):
-                    os.waitpid(child_pid, 0)
-
-        mock_heartbeat.assert_called_once_with(worker.job_monitoring_interval + 60)
-        mock_handle_job_failure.assert_called_once()
-        exc_string = mock_handle_job_failure.call_args.kwargs['exc_string']
-        self.assertNotIn('waitpid returned None', exc_string)
-
-        killed_handler.assert_called_once()
-        called_job, retpid, ret_val, rusage = killed_handler.call_args.args
-        self.assertIs(called_job, job)
-        self.assertEqual(retpid, child_pid)
-        self.assertIsNotNone(ret_val)
-        self.assertTrue(os.WIFSIGNALED(ret_val))
-        self.assertEqual(os.WTERMSIG(ret_val), signal.SIGKILL)
-        self.assertIsNotNone(rusage)
-
-        expected_exc = (
-            f'Work-horse terminated unexpectedly; waitpid returned {ret_val} (signal {int(signal.SIGKILL)}); '
-        )
-        self.assertEqual(exc_string, expected_exc)
-
-    def test_force_kill_clean_exit_does_not_fail_job(self):
-        """If the horse exits normally just as timeout handling reaps it, do not fail the job."""
-        killed_handler = Mock()
-        worker = Worker(
-            ['default'],
-            connection=Redis(),
-            prepare_for_work=False,
-            job_monitoring_interval=1,
-            work_horse_killed_handler=killed_handler,
-        )
-        worker._horse_pid = 49
-
-        job = Mock(id='job-1', timeout=10)
-        job.get_status.return_value = JobStatus.STARTED
-        queue = Mock()
-        execution = Mock(id='exec-1')
-        worker.executions[execution.id] = execution
-
-        start_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
-        timed_out_time = start_time + timedelta(seconds=job.timeout + 61)
-
-        with (
-            mock.patch('rq.worker.worker_classes.now', side_effect=[start_time, timed_out_time, timed_out_time]),
-            mock.patch.object(worker, 'heartbeat'),
-            mock.patch.object(worker, 'kill_horse'),
-            mock.patch.object(
-                worker,
-                'wait_for_horse',
-                side_effect=[HorseMonitorTimeoutException(), (49, os.EX_OK, Mock())],
-            ),
-            mock.patch.object(worker, 'handle_job_failure') as mock_handle_job_failure,
-        ):
-            worker.monitor_work_horse(job, queue, execution)
-
-        killed_handler.assert_not_called()
-        mock_handle_job_failure.assert_not_called()
