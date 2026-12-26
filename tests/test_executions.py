@@ -109,6 +109,7 @@ class TestRegistry(RQTestCase):
         """worker.heartbeat() refreshes the execution index TTL alongside the worker key"""
         job = self.queue.enqueue(say_hello)
         worker = Worker([self.queue], connection=self.connection)
+        worker.register_birth()
         worker.prepare_execution(job)
 
         worker.heartbeat(timeout=1000)
