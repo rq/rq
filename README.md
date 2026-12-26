@@ -228,6 +228,7 @@ cron.register(
     queue_name='reports',
     cron='0 8 1 * *'
 )
+```
 
 Cron jobs can also send webhooks to a monitoring endpoint when a scheduled run finishes or fails:
 
