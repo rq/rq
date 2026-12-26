@@ -1330,6 +1330,17 @@ class Job:
 
         return dependent_job_ids_by_queue
 
+    def _prepare_for_requeue(self, pipeline: Pipeline) -> None:
+        """Reset execution state and restore the job's queue lifetime."""
+        self.started_at = None
+        self.ended_at = None
+        self._exc_info = ''  # TODO: this should be removed
+        # HSET keeps the old expiry. With no queue TTL, undo the expiry set by cleanup().
+        if self.ttl is None:
+            pipeline.persist(self.key)
+            pipeline.persist(self.dependents_key)
+            pipeline.persist(self.dependencies_key)
+
     def requeue(self, at_front: bool = False) -> Job:
         """Requeues job
 
