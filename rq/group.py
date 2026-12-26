@@ -38,9 +38,11 @@ class Group:
         pipeline.execute()
 
     def cleanup(self):
-        """Delete jobs from the group's job registry that have been deleted or expired from Redis.
-        We assume while running this that alive jobs have all been fetched from Redis in fetch_jobs method"""
-        job_ids_by_key = {Job.key_for(as_text(job)): as_text(job) for job in self.connection.smembers(self.key)}
+        """Remove IDs of jobs that have been deleted or expired from Redis."""
+        self._remove_expired_jobs(as_text(job) for job in self.connection.smembers(self.key))
+
+    def _remove_expired_jobs(self, job_ids: Iterable[str]) -> None:
+        job_ids_by_key = {Job.key_for(job_id): job_id for job_id in job_ids}
         expired_job_ids = [job_ids_by_key[key] for key in missing_keys(self.connection, list(job_ids_by_key))]
         if expired_job_ids:
             self.connection.srem(self.key, *expired_job_ids)
@@ -58,10 +60,12 @@ class Group:
         return jobs
 
     def get_jobs(self) -> list:
-        """Retrieve list of job IDs from the group key in Redis"""
-        self.cleanup()
+        """Fetch the group's jobs and remove IDs of jobs that have expired or been deleted."""
         job_ids = [as_text(job) for job in self.connection.smembers(self.key)]
-        return [job for job in Job.fetch_many(job_ids, self.connection, serializer=self.serializer) if job is not None]
+        jobs = Job.fetch_many(job_ids, self.connection, serializer=self.serializer)
+        # Only recheck missing jobs, whose IDs may have been reused since the fetch.
+        self._remove_expired_jobs(job_id for job_id, job in zip(job_ids, jobs) if job is None)
+        return [job for job in jobs if job is not None]
 
     def delete_job(self, job_id: str, pipeline: Pipeline | None = None):
         pipe = pipeline if pipeline else self.connection.pipeline()

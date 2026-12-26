@@ -60,6 +60,12 @@ class TestGroup(RQTestCase):
         group = Group.create(connection=self.connection)
         jobs = group.enqueue_many(q, [self.job_1_data, self.job_2_data])
         self.assertCountEqual(group.get_jobs(), jobs)
+
+        self.connection.delete(jobs[0].key)
+        with mock.patch.object(self.connection, 'smembers', wraps=self.connection.smembers) as smembers:
+            self.assertEqual(group.get_jobs(), [jobs[1]])
+        smembers.assert_called_once_with(group.key)
+        assert not self.connection.sismember(group.key, jobs[0].id)
         q.empty()
 
     def test_fetch_group(self):
@@ -114,9 +120,9 @@ class TestGroup(RQTestCase):
         group.enqueue_many(q, [self.job_1_data, self.job_2_data])
         with mock.patch.object(self.connection, 'exists', wraps=self.connection.exists) as exists:
             group.cleanup()
+            self.assertEqual(len(group.get_jobs()), 2)
         exists.assert_called_once()
         self.assertEqual(len(exists.call_args.args), 2)
-        self.assertEqual(len(group.get_jobs()), 2)
 
     def test_group_added_to_registry(self):
         q = Queue(connection=self.connection)
