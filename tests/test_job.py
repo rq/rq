@@ -5,12 +5,13 @@ import time
 import zlib
 from datetime import datetime, timezone
 from pickle import dumps, loads
+from unittest import mock, skipIf
 from uuid import uuid4
 
 from rq.defaults import CALLBACK_TIMEOUT
 from rq.exceptions import DeserializationError, InvalidJobOperation, NoSuchJobError
 from rq.executions import Execution
-from rq.job import Callback, Job, JobStatus, cancel_job, get_current_job
+from rq.job import ZSTD_MAGIC, Callback, Job, JobStatus, cancel_job, get_current_job, zstd
 from rq.queue import Queue
 from rq.registry import (
     CanceledJobRegistry,
@@ -495,6 +496,53 @@ class TestJob(RQTestCase):
         job.meta = {'foo': 'baz'}
         job.save()
         self.assertEqual(loads(self.connection.hget(job.key, 'meta')), {'foo': 'baz'})
+
+    @skipIf(zstd is None, 'Requires Zstandard support')
+    def test_save_with_zstd(self):
+        """save(use_zstd=True) stores data that can be read back, later saves use zlib unless told otherwise."""
+        job = Job.create(func=fixtures.say_hello, args=('Lionel',), connection=self.connection)
+        job.save(use_zstd=True)
+        self.assertTrue(self.connection.hget(job.key, 'data').startswith(ZSTD_MAGIC))
+
+        job = Job.fetch(job.id, connection=self.connection)
+        self.assertEqual(job.args, ('Lionel',))
+
+        job.save()
+        self.assertEqual(zlib.decompress(self.connection.hget(job.key, 'data')), job.data)
+
+    @mock.patch('rq.job.zstd', None)
+    def test_save_with_zstd_unsupported(self):
+        """save(use_zstd=True) raises an error when Zstandard is not available."""
+        job = Job.create(func=fixtures.say_hello, connection=self.connection)
+        with self.assertRaises(RuntimeError):
+            job.save(use_zstd=True)
+        self.assertFalse(Job.exists(job.id, connection=self.connection))
+
+    def test_unreadable_zstd_data(self):
+        """Zstandard data that can't be decompressed is written back by save() until it is changed."""
+        job = Job.create(func=fixtures.say_hello, args=('Lionel',), connection=self.connection)
+        job.save()
+        # Can't be read with or without Zstandard support
+        unreadable_data = ZSTD_MAGIC + b'corrupt'
+        self.connection.hset(job.key, 'data', unreadable_data)
+
+        job = Job.fetch(job.id, connection=self.connection)
+        with self.assertRaisesRegex(DeserializationError, 'Zstandard'):
+            job.args
+        job.save()
+        self.assertEqual(self.connection.hget(job.key, 'data'), unreadable_data)
+
+        job.data = dumps(('tests.fixtures.say_hello', None, ('Stefan',), {}))
+        job.save()
+        self.assertEqual(Job.fetch(job.id, connection=self.connection).args, ('Stefan',))
+
+    def test_serializer_with_zstd_output(self):
+        """Zstandard data produced by a custom serializer is passed to the serializer untouched."""
+        job = Job.create(func=fixtures.say_hello, connection=self.connection)
+        job.data = ZSTD_MAGIC + b'serialized'
+        job.save()
+        job.refresh()
+        self.assertEqual(job.data, ZSTD_MAGIC + b'serialized')
 
     def test_unpickleable_result(self):
         """Unpickleable job result doesn't crash job.save() and job.refresh()"""
