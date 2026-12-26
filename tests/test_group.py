@@ -108,6 +108,14 @@ class TestGroup(RQTestCase):
         assert job.id not in redis_jobs
         assert job not in group.get_jobs()
 
+    def test_job_can_be_deleted_after_its_group_is_gone(self):
+        q = Queue(connection=self.connection)
+        group = Group.create(connection=self.connection)
+        [job] = group.enqueue_many(q, [self.job_1_data])
+        group.delete_job(job.id)  # Redis removes the group key with its last job
+        job.delete()
+        assert not Job.exists(job.id, connection=self.connection)
+
     def test_cleanup_checks_alive_jobs_with_one_exists_call(self):
         q = Queue(connection=self.connection)
         group = Group.create(connection=self.connection)
