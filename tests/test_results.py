@@ -3,7 +3,7 @@ import threading
 import time
 from datetime import timedelta
 
-from redis import ConnectionPool, Redis
+from redis import Connection, ConnectionPool, Redis
 from redis.backoff import NoBackoff
 from redis.retry import Retry as RedisRetry
 
@@ -433,15 +433,47 @@ class TestResult(RQTestCase):
         self.assertIsNone(Result.fetch_latest(job, timeout=2))
         self.assertGreaterEqual(time.monotonic() - started_at, 2)
 
+    def test_blocking_results_with_short_socket_timeout(self):
+        """Redis can end a block ~100 ms late, which must not trip a socket timeout shorter than that."""
+        connection = self._connection_with_socket_timeout(0.05)
+        # Connecting is not under test, so don't let it time out.
+        connection.connection_pool.connection_kwargs['socket_connect_timeout'] = 5
+        job = Queue(connection=connection).enqueue(say_hello)
+
+        started_at = time.monotonic()
+        self.assertIsNone(Result.fetch_latest(job, timeout=1))
+        self.assertGreaterEqual(time.monotonic() - started_at, 1)
+
+        Result.create(job, Result.Type.SUCCESSFUL, ttl=10, return_value=1)
+        self.assertEqual(Result.fetch_latest(job, timeout=1).return_value, 1)
+
+    def test_blocking_results_longer_than_default_socket_timeout(self):
+        """A socket timeout that is only the connection class's default is respected too."""
+
+        class ShortTimeoutConnection(Connection):
+            def __init__(self, socket_timeout=1, **kwargs):
+                super().__init__(socket_timeout=socket_timeout, **kwargs)
+
+        kwargs = {**self.connection.connection_pool.connection_kwargs, 'retry': RedisRetry(NoBackoff(), 0)}
+        kwargs.pop('socket_timeout', None)
+        pool = ConnectionPool(connection_class=ShortTimeoutConnection, **kwargs)
+        self.addCleanup(pool.disconnect)
+        job = Queue(connection=Redis(connection_pool=pool)).enqueue(say_hello)
+
+        started_at = time.monotonic()
+        self.assertIsNone(Result.fetch_latest(job, timeout=2))
+        self.assertGreaterEqual(time.monotonic() - started_at, 2)
+        self.assertNotIn('socket_timeout', pool.connection_kwargs)
+
     def test_blocking_results_arrive_after_socket_timeout(self):
         """A result that arrives later than the socket timeout is still returned."""
         connection = self._connection_with_socket_timeout(1)
         job = Queue(connection=connection).enqueue(say_hello)
         timer = threading.Timer(1.5, Result.create, args=(job, Result.Type.SUCCESSFUL, 10), kwargs={'return_value': 1})
+        started_at = time.monotonic()
         timer.start()
         self.addCleanup(timer.cancel)
 
-        started_at = time.monotonic()
         result = Result.fetch_latest(job, timeout=5)
         blocked_for = time.monotonic() - started_at
 

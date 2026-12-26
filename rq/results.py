@@ -290,11 +290,28 @@ class Result:
         One XREAD that blocks for longer than the connection's `socket_timeout` fails with
         redis.exceptions.TimeoutError, so this blocks in steps of half the socket timeout
         until an entry arrives or `timeout` runs out. Returns XREAD's reply as redis-py gives it.
+
+        Redis can end a block about 100 ms late (1/hz, at the default hz of 10), which a short
+        socket timeout leaves no room for, so below 0.25 seconds this polls without blocking.
         """
-        socket_timeout = connection.connection_pool.connection_kwargs.get('socket_timeout')
+        pool = connection.connection_pool
+        if 'socket_timeout' in pool.connection_kwargs:
+            socket_timeout = pool.connection_kwargs['socket_timeout']
+        else:
+            # Pools not built by Redis() (e.g. from_url() or Sentinel) leave out the default, which depends on
+            # the redis-py version. Read it off a throwaway connection, which doesn't connect or join the pool.
+            socket_timeout = pool.connection_class(**pool.connection_kwargs).socket_timeout
+        should_poll = socket_timeout is not None and socket_timeout < 0.25
         deadline = time.monotonic() + timeout
         while True:
             remaining = deadline - time.monotonic()
+            if should_poll:
+                response = connection.xread({key: '0-0'})
+                if response or time.monotonic() >= deadline:
+                    return response
+                time.sleep(min(remaining, 0.05))
+                continue
+
             step = remaining if socket_timeout is None else min(remaining, socket_timeout / 2)
             # XREAD's block is in milliseconds, and block=0 waits forever, so block at least 1 ms.
             # "0-0" is the special value for the first item in the stream, like '-' for xrevrange.
