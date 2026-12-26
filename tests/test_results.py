@@ -2,6 +2,8 @@ import tempfile
 import time
 from datetime import timedelta
 
+from redis import ConnectionPool, Redis
+
 from rq.defaults import DEFAULT_FAILURE_TTL, UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
 from rq.executions import prepare_execution
 from rq.job import Job, Retry
@@ -403,3 +405,14 @@ class TestResult(RQTestCase):
         Result.create(job, Result.Type.SUCCESSFUL, ttl=10, return_value=2)
         result_blocking = Result.fetch_latest(job, timeout=1)
         self.assertEqual(result_blocking.return_value, 2)
+
+    def test_blocking_result_with_resp3(self):
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(say_hello)
+        Result.create(job, Result.Type.SUCCESSFUL, ttl=10, return_value=1)
+        kwargs = {**self.connection.connection_pool.connection_kwargs, 'protocol': 3}
+        client = Redis(connection_pool=ConnectionPool(**kwargs))
+        self.addCleanup(client.connection_pool.disconnect)
+        job = Job.fetch(job.id, connection=client)
+
+        self.assertEqual(job.latest_result(timeout=1).return_value, 1)
