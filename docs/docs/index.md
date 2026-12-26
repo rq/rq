@@ -541,6 +541,11 @@ queued_job_ids = q.job_ids # Gets a list of job IDs from the queue
 queued_jobs = q.jobs # Gets a list of enqueued job instances
 job = q.fetch_job('my_id') # Returns job having ID "my_id"
 
+# Remove queue entries without deleting the job
+q.remove('my_id')  # Remove the first occurrence
+q.remove('my_id', limit=5)  # Remove up to five matches from the front
+q.remove('my_id', limit=0)  # Scan the whole queue and remove all matches
+
 # Emptying a queue, this will delete all jobs in this queue
 q.empty()
 
