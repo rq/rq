@@ -106,6 +106,22 @@ class TestQueue(RQTestCase):
         self.assertEqual(job.results(), [])
         self.assertEqual(len(other_job.results()), 1)
 
+    def test_empty_removes_dependencies(self):
+        """Emptying a queue deletes the dependency set of each job it removes"""
+        queue = Queue(connection=self.connection)
+        parent = queue.enqueue(say_hello)
+        job = queue.enqueue(say_hello, depends_on=parent)
+        self.assertEqual(job.get_status(), JobStatus.DEFERRED)
+        parent.set_status(JobStatus.FINISHED)
+        queue.enqueue_dependents(parent)
+        self.assertEqual(job.get_status(), JobStatus.QUEUED)
+        self.assertEqual(self.connection.ttl(job.dependencies_key), -1)
+
+        self.assertEqual(queue.empty(), 2)
+
+        self.assertFalse(Job.exists(job.id, connection=self.connection))
+        self.assertFalse(self.connection.exists(job.dependencies_key))
+
     def test_queue_is_empty(self):
         """Detecting empty queues."""
         q = Queue(connection=self.connection)

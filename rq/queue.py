@@ -319,9 +319,11 @@ class Queue:
                     break
                 end
 
-                -- Delete the relevant keys
+                -- Delete the relevant keys. The dependencies key has an extra ":"
+                -- after the prefix, see Job.dependencies_key.
                 redis.call("del", prefix..job_id, result_prefix..job_id)
                 redis.call("del", prefix..job_id..":dependents")
+                redis.call("del", prefix..":"..job_id..":dependencies")
                 count = count + 1
             end
             return count
