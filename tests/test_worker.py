@@ -1,3 +1,4 @@
+import errno
 import json
 import multiprocessing
 import os
@@ -1610,6 +1611,96 @@ class TestWorker(RQTestCase):
         worker._shutdown_requested_date = now() - timedelta(seconds=2)
         with mock.patch.object(worker, 'kill_horse') as mocked:
             self.assertRaises(SystemExit, worker.request_force_stop, 1, frame=None)
+
+    def test_kill_horse_without_horse(self):
+        worker = Worker('foo', connection=self.connection)
+        for pid in (0, -1):
+            worker._horse_pid = pid
+            with (
+                mock.patch('os.getpgid') as getpgid,
+                mock.patch('os.killpg') as killpg,
+                mock.patch('os.kill') as kill,
+            ):
+                worker.kill_horse()
+            getpgid.assert_not_called()
+            killpg.assert_not_called()
+            kill.assert_not_called()
+
+    @mock.patch('os.getpgrp', return_value=100)
+    @mock.patch('os.getpgid', return_value=100)
+    @mock.patch('os.killpg')
+    @mock.patch('os.kill')
+    def test_kill_horse_avoids_worker_process_group(self, kill, killpg, getpgid, getpgrp):
+        worker = Worker('foo', connection=self.connection)
+        worker._horse_pid = 12345
+        worker.kill_horse()
+        getpgid.assert_called_once_with(12345)
+        killpg.assert_not_called()
+        kill.assert_called_once_with(12345, signal.SIGKILL)
+
+    @mock.patch('os.getpgrp', return_value=100)
+    @mock.patch('os.getpgid', return_value=12345)
+    @mock.patch('os.killpg')
+    @mock.patch('os.kill')
+    def test_kill_horse_kills_separate_process_group(self, kill, killpg, getpgid, getpgrp):
+        worker = Worker('foo', connection=self.connection)
+        worker._horse_pid = 12345
+        worker.kill_horse()
+        getpgid.assert_called_once_with(12345)
+        killpg.assert_called_once_with(12345, signal.SIGKILL)
+        kill.assert_not_called()
+
+    @mock.patch('os.getpgrp', return_value=100)
+    @mock.patch('os.killpg')
+    @mock.patch('os.kill')
+    def test_kill_horse_snapshots_horse_pid_on_concurrent_reset(self, kill, killpg, getpgrp):
+        worker = Worker('foo', connection=self.connection)
+        worker._horse_pid = 12345
+
+        def reset_horse_pid(pid):
+            worker._horse_pid = 0
+            return 100
+
+        with mock.patch('os.getpgid', side_effect=reset_horse_pid) as getpgid:
+            worker.kill_horse()
+
+        getpgid.assert_called_once_with(12345)
+        killpg.assert_not_called()
+        kill.assert_called_once_with(12345, signal.SIGKILL)
+
+    @mock.patch('os.setpgid')
+    @mock.patch('os.fork', return_value=4242)
+    def test_fork_work_horse_sets_child_process_group(self, fork, setpgid):
+        worker = Worker('foo', connection=self.connection)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            worker.fork_work_horse(Mock(id='job-id'), Mock())
+        setpgid.assert_called_once_with(4242, 4242)
+        self.assertEqual(worker.horse_pid, 4242)
+
+        for err in (errno.EACCES, errno.EPERM, errno.ESRCH):
+            worker = Worker('foo', connection=self.connection)
+            setpgid.reset_mock()
+            setpgid.side_effect = OSError(err, os.strerror(err))
+            with mock.patch.dict(os.environ, {}, clear=False):
+                worker.fork_work_horse(Mock(id='job-id'), Mock())
+            setpgid.assert_called_once_with(4242, 4242)
+            self.assertEqual(worker.horse_pid, 4242)
+
+        worker = Worker('foo', connection=self.connection)
+        setpgid.reset_mock()
+        setpgid.side_effect = OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            with self.assertRaises(OSError) as cm:
+                worker.fork_work_horse(Mock(id='job-id'), Mock())
+        self.assertEqual(cm.exception.errno, errno.EINVAL)
+
+    def test_request_stop_execution_without_horse(self):
+        worker = Worker('foo', connection=self.connection)
+        worker.executions['exec-1'] = Mock(job_id='job-1')
+        with mock.patch.object(worker, 'kill_horse') as kill_horse:
+            worker.request_stop_execution('exec-1')
+        kill_horse.assert_not_called()
+        self.assertIsNone(worker._stopped_job_id)
 
     def test_dequeue_round_robin(self):
         qs = [Queue(f'q{i}', connection=self.connection) for i in range(5)]
