@@ -38,9 +38,18 @@ class Worker(BaseWorker):
         Args:
             sig (signal.Signals, optional): _description_. Defaults to SIGKILL.
         """
+        horse_pid = self.horse_pid
+        if horse_pid <= 0:
+            self.log.debug('Worker %s: no horse to kill', self.name)
+            return
         try:
-            os.killpg(os.getpgid(self.horse_pid), sig)
-            self.log.info('Worker %s: killed horse pid %s', self.name, self.horse_pid)
+            pgid = os.getpgid(horse_pid)
+            if pgid == os.getpgrp():
+                # The horse has not moved to its own process group yet; signal only the horse.
+                os.kill(horse_pid, sig)
+            else:
+                os.killpg(pgid, sig)
+            self.log.info('Worker %s: killed horse pid %s', self.name, horse_pid)
         except OSError as e:
             if e.errno == errno.ESRCH:
                 # "No such process" is fine with us
@@ -73,6 +82,11 @@ class Worker(BaseWorker):
             self.main_work_horse(job, queue)
             os._exit(0)  # just in case
         else:
+            try:
+                os.setpgid(child_pid, child_pid)
+            except OSError as e:
+                if e.errno not in (errno.EACCES, errno.EPERM, errno.ESRCH):
+                    raise
             self._horse_pid = child_pid
             self.procline(f'Forked {child_pid} at {time.time()}')
 

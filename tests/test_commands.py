@@ -7,6 +7,7 @@ from redis.exceptions import ResponseError
 
 from rq import Queue, Worker
 from rq.command import (
+    handle_stop_job_command,
     send_command,
     send_kill_horse_command,
     send_shutdown_command,
@@ -94,6 +95,14 @@ class TestCommands(RQTestCase):
         # Since worker is not busy, command will be ignored
         self.assertEqual(worker.get_state(), WorkerStatus.IDLE)
         send_shutdown_command(connection, worker.name)
+
+    def test_stop_job_command_without_horse(self):
+        worker = Worker('foo', connection=self.connection)
+        worker.executions['exec-1'] = mock.Mock(job_id='job-1')
+        with mock.patch.object(worker, 'kill_horse') as kill_horse:
+            handle_stop_job_command(worker, {'job_id': 'job-1'})
+        kill_horse.assert_not_called()
+        self.assertIsNone(worker._stopped_job_id)
 
     def test_stop_job_command(self):
         """Ensure that stop_job command works properly."""

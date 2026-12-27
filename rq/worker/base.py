@@ -1736,6 +1736,9 @@ class BaseWorker:
         if not execution:
             self.log.warning('Not running execution %s, command ignored.', execution_id)
             return
+        if not self.horse_pid:
+            self.log.warning('No work horse running for execution %s, command ignored.', execution_id)
+            return
         self._stopped_job_id = execution.job_id
         self.kill_horse()
 
