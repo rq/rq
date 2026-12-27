@@ -1337,12 +1337,18 @@ class BaseWorker:
         pipeline.hincrbyfloat(self.key, 'total_working_time', job_execution_time.total_seconds())
 
     def handle_exception(self, job: Job, *exc_info):
-        """Walks the exception handler stack to delegate exception handling.
+        """Log the exception, then walk the exception handler stack."""
+        self.log.debug('Worker %s: handling exception for %s.', self.name, job.id)
+        self.log_exception(job, *exc_info)
+        call_exception_handlers(self._exc_handlers, job, *exc_info)
+
+    def log_exception(self, job: Job, *exc_info) -> None:
+        """Override this method to customize the worker's exception log.
+
         If the job cannot be deserialized, it will raise when func_name or
         the other properties are accessed, which will stop exceptions from
         being properly logged, so we guard against it here.
         """
-        self.log.debug('Worker %s: handling exception for %s.', self.name, job.id)
         exc_string = format_exc_info(exc_info)
         try:
             extra = {'func': job.func_name, 'arguments': job.args, 'kwargs': job.kwargs}
@@ -1363,8 +1369,6 @@ class BaseWorker:
             exc_string,
             extra=extra,
         )
-
-        call_exception_handlers(self._exc_handlers, job, *exc_info)
 
     def push_exc_handler(self, handler_func):
         """Pushes an exception handler onto the exc handler stack."""

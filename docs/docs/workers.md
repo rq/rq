@@ -325,6 +325,19 @@ Alternatively, you can also pass in these options via environment variables.
 
 RQ logs to the `rq.worker`, `rq.job`, `rq.queue`, `rq.scheduler`, `rq.cron` and `rq.worker_pool` loggers. RQ only sets up its own log handlers when no handler is configured anywhere in the logger hierarchy, so if your application configures logging first, RQ leaves it untouched.
 
+Workers log the full traceback by default. To log a shorter message, override
+`log_exception` in a custom worker. Registered exception handlers still receive
+the original exception and traceback.
+
+```python
+from rq import Worker
+
+
+class CompactWorker(Worker):
+    def log_exception(self, job, exc_type, exc_value, traceback):
+        self.log.error('Job %s: %s: %s', job.id, exc_type.__name__, exc_value)
+```
+
 ## Custom Worker Classes
 
 There are times when you want to customize the worker's behavior. Some of the
