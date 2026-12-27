@@ -10,7 +10,7 @@ import socket
 import sys
 import time
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta
 from enum import Enum
 from random import shuffle
@@ -133,7 +133,7 @@ class BaseWorker:
 
     def __init__(
         self,
-        queues: str | Queue | Sequence[str] | Sequence[Queue],
+        queues: str | Queue | Iterable[str] | Iterable[Queue],
         name: str | None = None,
         default_result_ttl=DEFAULT_RESULT_TTL,
         connection: Redis | None = None,
@@ -163,8 +163,9 @@ class BaseWorker:
         self.job_monitoring_interval = job_monitoring_interval
         self.maintenance_interval = maintenance_interval
 
+        queue_list = ensure_job_list(queues)
         if not connection:
-            connection = get_connection_from_queues(queues)
+            connection = get_connection_from_queues(queue_list)
 
         assert connection
         connection = self._set_connection(connection)
@@ -201,7 +202,7 @@ class BaseWorker:
                 if isinstance(q, str)
                 else q
             )
-            for q in ensure_job_list(queues)
+            for q in queue_list
         ]
 
         self.name: str = name or uuid4().hex

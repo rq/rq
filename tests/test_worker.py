@@ -223,6 +223,14 @@ class TestWorker(RQTestCase):
         w = Worker([], connection=self.connection, worker_ttl=20)
         self.assertEqual(w.worker_ttl, 20)
 
+    def test_create_worker_from_queue_iterator(self):
+        queues = [Queue(name, connection=self.connection) for name in ('high', 'low')]
+
+        worker = Worker(iter(queues))
+
+        self.assertIs(worker.connection, self.connection)
+        self.assertEqual(worker.queue_names(), ['high', 'low'])
+
     def test_create_worker_with_unsupported_client_list(self):
         """Worker creation falls back to unknown IP when CLIENT LIST is unsupported."""
         q = Queue('foo', connection=self.connection)
