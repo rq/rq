@@ -10,13 +10,14 @@ from typing import cast
 from unittest.mock import patch
 
 from redis import Redis
+from redis.exceptions import ConnectionError, TimeoutError
 
 from rq import Queue, cron, utils
 from rq.connections import get_connection_kwargs
 from rq.cron import CronJob, CronScheduler, _job_data_registry
 from rq.cron_scheduler_registry import get_keys, get_registry_key
 from rq.defaults import DEFAULT_CRON_SCHEDULER_TTL, DEFAULT_RESULT_TTL
-from rq.exceptions import SchedulerNotFound
+from rq.exceptions import SchedulerNotFound, StopRequested
 from rq.webhook import Webhook
 from rq.worker import SimpleWorker
 from tests import RQTestCase, system_timezone
@@ -875,6 +876,60 @@ class TestCronScheduler(RQTestCase):
 
             # Verify lifecycle methods were called
             mock_register_death.assert_called_once()
+
+    @patch('rq.cron.time.sleep')
+    @patch('rq.cron.CronScheduler._install_signal_handlers')
+    def test_start_retries_with_backoff_when_redis_is_unreachable(self, _, mock_sleep):
+        """start() waits longer after each failed attempt, up to a limit, and starts over once reconnected"""
+        scheduler = CronScheduler(connection=self.connection)
+        scheduler.max_connection_wait_time = 3.0
+        outcomes = [ConnectionError(), TimeoutError(), ConnectionError(), None, ConnectionError(), StopRequested()]
+
+        with patch.object(scheduler, 'heartbeat', side_effect=outcomes):
+            scheduler.start()
+
+        # No jobs are registered, so the successful iteration sleeps for 60 seconds
+        self.assertEqual([call.args[0] for call in mock_sleep.call_args_list], [1.0, 2.0, 3.0, 60, 1.0])
+
+    @patch('rq.cron.time.sleep')
+    @patch('rq.cron.CronScheduler._install_signal_handlers')
+    def test_start_resumes_where_the_connection_was_lost(self, *_):
+        """Jobs enqueued before the connection was lost aren't enqueued again, and their timing is still saved"""
+        scheduler = CronScheduler(connection=self.connection, name='reconnecting-scheduler')
+        cron_job = scheduler.register(say_hello, 'default', interval=60)
+        save = scheduler.save
+        save_calls = 0
+
+        def save_failing_after_enqueue(pipeline=None):
+            nonlocal save_calls
+            save_calls += 1
+            # The first call comes from register_birth()
+            if save_calls == 2:
+                raise ConnectionError()
+            save(pipeline)
+
+        with (
+            patch.object(scheduler, 'save', side_effect=save_failing_after_enqueue),
+            patch.object(scheduler, 'heartbeat', side_effect=StopRequested),
+        ):
+            scheduler.start()
+
+        self.assertEqual(Queue('default', connection=self.connection).count, 1)
+        saved_job = CronScheduler.fetch(scheduler.name, self.connection).get_jobs()[0]
+        self.assertEqual(saved_job.latest_enqueue_time, cron_job.latest_enqueue_time)
+
+    @patch('rq.cron.CronScheduler._install_signal_handlers')
+    def test_start_stops_cleanly_when_death_cannot_be_registered(self, _):
+        """A shutdown request is honored even if Redis is unreachable or has lost the registry entry"""
+        for error in (ConnectionError(), TimeoutError(), SchedulerNotFound()):
+            with self.subTest(error=type(error).__name__):
+                scheduler = CronScheduler(connection=self.connection)
+                with (
+                    patch.object(scheduler, 'enqueue_jobs', side_effect=StopRequested),
+                    patch.object(scheduler, 'register_death', side_effect=error) as mock_register_death,
+                ):
+                    scheduler.start()
+                mock_register_death.assert_called_once()
 
     def test_sigint_handling(self):
         """Test that sending SIGINT to the process stops the scheduler"""

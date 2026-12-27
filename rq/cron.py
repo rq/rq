@@ -16,6 +16,7 @@ from typing import Any
 from croniter import croniter
 from redis import Redis
 from redis.client import Pipeline
+from redis.exceptions import ConnectionError, TimeoutError
 
 from . import cron_job_registry, cron_scheduler_registry
 from .defaults import (
@@ -288,6 +289,11 @@ class CronJob:
 class CronScheduler:
     """Simple interval-based job scheduler for RQ"""
 
+    # Factor to increase the wait time by while Redis stays unreachable.
+    exponential_backoff_factor = 2.0
+    # Longest wait (in seconds) between two attempts to reach Redis.
+    max_connection_wait_time = 60.0
+
     def __init__(
         self,
         connection: Redis,
@@ -425,13 +431,32 @@ class CronScheduler:
         self._install_signal_handlers()
         self.register_birth()
 
+        connection_wait_time = 1.0
+        has_unsaved_timing = False
         try:
             while True:
-                enqueued_jobs = self.enqueue_jobs()
-                if enqueued_jobs:
-                    # Persist updated job timing data to Redis
-                    self.save()
-                self.heartbeat()
+                try:
+                    if self.enqueue_jobs():
+                        has_unsaved_timing = True
+                    if has_unsaved_timing:
+                        # Persist updated job timing data to Redis
+                        self.save()
+                        has_unsaved_timing = False
+                    self.heartbeat()
+                except (ConnectionError, TimeoutError) as e:
+                    self.log.error(
+                        'CronScheduler %s: could not connect to Redis instance: %s retrying in %d seconds...',
+                        self.name,
+                        e,
+                        connection_wait_time,
+                    )
+                    time.sleep(connection_wait_time)
+                    connection_wait_time = min(
+                        connection_wait_time * self.exponential_backoff_factor, self.max_connection_wait_time
+                    )
+                    continue
+
+                connection_wait_time = 1.0
                 sleep_time = self.calculate_sleep_interval()
                 if sleep_time > 0:
                     self.log.debug(f'Sleeping for {sleep_time} seconds...')
@@ -442,7 +467,11 @@ class CronScheduler:
             self.log.info('CronScheduler %s: stop requested', self.name)
         finally:
             # Register death before shutting down
-            self.register_death()
+            try:
+                self.register_death()
+            except (ConnectionError, TimeoutError, SchedulerNotFound) as e:
+                # The registry entry is already gone, or is cleaned up once its heartbeat is stale
+                self.log.warning('CronScheduler %s: could not register death: %s', self.name, e)
             self.log.info('CronScheduler %s: shutdown complete', self.name)
 
     def load_config_from_file(self, config_path: str):
