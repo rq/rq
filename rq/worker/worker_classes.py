@@ -183,6 +183,9 @@ class SpawnWorker(Worker):
     This implementation is intended for POSIX environments where `os.fork()` is unsafe, like macOS.
     """
 
+    # The settings are part of the horse's source code, and Linux limits one program argument to 128 KiB
+    max_config_size = 120 * 1024
+
     def bootstrap(
         self,
         logging_level: str | None = 'INFO',
@@ -201,8 +204,13 @@ class SpawnWorker(Worker):
                 raise ValueError(
                     f'SpawnWorker cannot use {obj!r}: objects defined in __main__ are not importable by the work horse'
                 )
-        # Reject unpicklable configuration before registering or dequeuing work.
-        self._dump_worker_config()
+        # Reject unpicklable or oversized configuration before registering or dequeuing work.
+        size = len(repr(self._dump_worker_config()))
+        if size > self.max_config_size:
+            raise ValueError(
+                f'SpawnWorker cannot pass {size} bytes of settings to the work horse, the limit is '
+                f'{self.max_config_size}. Check the state of {self.serializer!r} and of the exception handlers'
+            )
         super().bootstrap(logging_level, date_format, log_format)
 
     def _dump_worker_config(self) -> bytes:

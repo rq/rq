@@ -226,6 +226,18 @@ class TestWorker(RQTestCase):
         self.assertEqual(job.meta, {'foo': 1})
         self.assertNotIn(job, FailedJobRegistry(queue=queue))
 
+    def test_rejects_oversized_config_before_dequeue(self):
+        """A serializer whose state does not fit into the horse's source code is rejected at startup."""
+        serializer = JSONSerializer()
+        serializer.dictionary = bytes(range(256)) * 256
+        queue = Queue('foo', connection=self.connection, serializer=serializer)
+        job = queue.enqueue(say_hello)
+
+        with self.assertRaisesRegex(ValueError, 'bytes of settings'):
+            SpawnWorker([queue], serializer=serializer).work(burst=True)
+
+        self.assertEqual(queue.job_ids, [job.id])
+
     def test_rejects_unpicklable_config_before_dequeue(self):
         queue = Queue('foo', connection=self.connection)
         queue.enqueue(say_hello)
