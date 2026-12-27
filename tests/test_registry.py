@@ -967,6 +967,8 @@ class TestStartedJobRegistry(RQTestCase):
             self.queue.remove(parent.id)
             parent.set_status(JobStatus.STARTED)
             self.connection.zadd(self.registry.key, {f'{parent.id}:execution': 1})
+        # A second expired execution must not release the strict dependent.
+        self.connection.zadd(self.registry.key, {f'{parents[0].id}:other': 2})
 
         self.registry.cleanup()
 
