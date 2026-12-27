@@ -301,9 +301,12 @@ class StartedJobRegistry(BaseRegistry):
             queue = self.get_queue()
             processed_jobs = []
             failed_jobs = []
+            failed_job_ids: set[str] = set()
 
             with self.connection.pipeline() as pipeline:
                 for job_id in job_ids:
+                    if job_id in failed_job_ids:
+                        continue
                     try:
                         job = self.job_class.fetch(job_id, connection=self.connection, serializer=self.serializer)
                     except NoSuchJobError:
@@ -338,8 +341,10 @@ class StartedJobRegistry(BaseRegistry):
                         )
                         logger.warning('%s cleanup: %s %s', self.__class__.__name__, job.id, exc_string)
                         record_job_failure(job, exc_string, pipeline)
-                        # Use the cached status: FAILED is still buffered in the pipeline.
-                        queue.enqueue_dependents(job, refresh_job_status=False)
+                        # The current failure already blocks strict dependents. Earlier failures
+                        # in this batch still look STARTED in Redis, so skip them in the check.
+                        queue.enqueue_dependents(job, exclude_job_id=failed_job_ids, refresh_job_status=False)
+                        failed_job_ids.add(job.id)
                         failed_jobs.append((job, exc_string))
 
                     processed_jobs.append(job)

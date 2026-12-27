@@ -958,6 +958,22 @@ class TestStartedJobRegistry(RQTestCase):
         self.assertIn(job.id, failed_job_registry)
         self.assertNotIn(job, self.registry)
 
+    def test_cleanup_enqueues_dependent_once_when_both_parents_are_abandoned(self):
+        parents = [self.queue.enqueue(say_hello) for _ in range(2)]
+        child = self.queue.enqueue(say_hello, depends_on=Dependency(jobs=parents, allow_failure=True))
+        strict = self.queue.enqueue(say_hello, depends_on=parents)
+
+        for parent in parents:
+            self.queue.remove(parent.id)
+            parent.set_status(JobStatus.STARTED)
+            self.connection.zadd(self.registry.key, {f'{parent.id}:execution': 1})
+
+        self.registry.cleanup()
+
+        self.assertTrue(all(parent.is_failed for parent in parents))
+        self.assertEqual(self.queue.get_job_ids(), [child.id])
+        self.assertTrue(strict.is_deferred)
+
     def test_enqueue_dependents_when_parent_job_is_abandoned(self):
         """Enqueuing parent job's dependencies after moving it to FailedJobRegistry due to AbandonedJobError."""
         queue = Queue(connection=self.connection)
