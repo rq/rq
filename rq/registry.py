@@ -349,18 +349,21 @@ class StartedJobRegistry(BaseRegistry):
             self.connection.delete(self.cleanup_lock_key)
 
     def _fail_abandoned_job(self, job: Job, queue: Queue, exc_string: str) -> None:
-        # Commit each failure with its ready dependents so the next parent sees it.
-        job._status = JobStatus.FAILED
-        ready: dict[str, list[str]] = {}
+        # Prepare the failure before WATCH takes a connection. Deleting an
+        # immediately expired job needs to read its status and executions.
+        with self.connection.pipeline() as failure:
+            record_job_failure(job, exc_string, failure)
 
-        def fail(pipe: Pipeline) -> None:
-            nonlocal ready
-            ready = queue.move_dependents_to_ready(job, pipeline=pipe, refresh_job_status=False)
-            if not pipe.explicit_transaction:
-                pipe.multi()
-            record_job_failure(job, exc_string, pipe)
+            def fail(pipe: Pipeline) -> dict[str, list[str]]:
+                watched = Queue(self.name, connection=pipe, job_class=queue.job_class, serializer=self.serializer)
+                ready = watched.move_dependents_to_ready(job, pipeline=pipe, refresh_job_status=False)
+                if not pipe.explicit_transaction:
+                    pipe.multi()
+                # Include the same pending writes on each WATCH retry, without a separate EXEC.
+                pipe.command_stack.extend(failure.command_stack)
+                return ready
 
-        self.connection.transaction(fail, job.dependents_key)
+            ready = self.connection.transaction(fail, job.dependents_key, value_from_callable=True)
         queue.enqueue_ready_jobs_by_queue(ready)
         job.send_webhooks(JobStatus.FAILED, exc_string=exc_string)
         release_slot(job)
@@ -616,6 +619,8 @@ class ReadyJobRegistry(BaseRegistry):
             return []
 
         queue = Queue(name=self.name, connection=self.connection, job_class=self.job_class, serializer=self.serializer)
+        # Read the server version before WATCH reserves a connection for enqueueing.
+        queue.get_redis_server_version()
         fetched = self.job_class.fetch_many(job_ids, connection=self.connection, serializer=self.serializer)
 
         enqueued: list[Job] = []

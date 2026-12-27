@@ -4,7 +4,9 @@ from unittest import mock
 from unittest.mock import ANY
 
 import pytest
+from redis import Redis
 
+from rq.connections import get_connection_kwargs
 from rq.defaults import DEFAULT_FAILURE_TTL
 from rq.exceptions import AbandonedJobError, InvalidJobOperation
 from rq.executions import Execution
@@ -982,6 +984,20 @@ class TestStartedJobRegistry(RQTestCase):
         self.queue.ready_job_registry.cleanup()
         self.assertEqual(self.queue.get_job_ids(), [child.id])
         self.assertTrue(strict.is_deferred)
+
+    def test_cleanup_with_one_connection_and_immediate_expiry(self):
+        jobs = [self.queue.enqueue(say_hello, failure_ttl=0) for _ in range(2)]
+        child = self.queue.enqueue(say_hello, depends_on=Dependency(jobs=[jobs[1]], allow_failure=True))
+        for index, job in enumerate(jobs):
+            self.queue.remove(job.id)
+            job.set_status(JobStatus.STARTED)
+            self.connection.zadd(self.registry.key, {f'{job.id}:execution': index + 1})
+
+        with Redis(max_connections=1, **get_connection_kwargs(self.connection)) as connection:
+            StartedJobRegistry(connection=connection).cleanup()
+
+        self.assertEqual(self.connection.exists(*(job.key for job in jobs)), 0)
+        self.assertEqual(self.queue.get_job_ids(), [child.id])
 
     def test_enqueue_dependents_when_parent_job_is_abandoned(self):
         """Enqueuing parent job's dependencies after moving it to FailedJobRegistry due to AbandonedJobError."""
