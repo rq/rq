@@ -235,9 +235,12 @@ Note: if you want to enqueue the dependents of the job you
 are trying to cancel use the following:
 
 ```python
+from redis import Redis
 from rq import cancel_job
+
 cancel_job(
   '2eafc1e6-48c2-464b-a0ff-88fd199d039c',
+  connection=Redis(),
   enqueue_dependents=True
 )
 ```

@@ -228,7 +228,7 @@ class RateLimitRegistry:
         """Add a job to the rate_limited set."""
         self._migrate_legacy_config_collisions(pipeline)
         if timestamp is None:
-            timestamp = current_timestamp()
+            timestamp = now().timestamp()
         pipeline.zadd(self.rate_limited_key, {job_id: timestamp})
 
     def acquire_and_enqueue(

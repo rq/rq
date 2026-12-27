@@ -576,7 +576,7 @@ rq worker-pool high default low -n 3
 Options:
 * `-u` or `--url <Redis connection URL>`: as defined in [redis-py's docs](https://redis.readthedocs.io/en/stable/connections.html#redis.Redis.from_url).
 * `-w` or `--worker-class <path.to.Worker>`: defaults to `rq.worker.Worker`. `rq.worker.SimpleWorker` is also an option.
-* `-n` or `--num-workers <number of worker>`: defaults to 2.
+* `-n` or `--num-workers <number of worker>`: defaults to 1.
 * `-b` or `--burst`: run workers in burst mode (stops after all jobs in queue have been processed).
 * `-l` or `--logging-level <level>`: defaults to `INFO`. `DEBUG`, `WARNING`, `ERROR` and `CRITICAL` are supported.
 * `-S` or `--serializer <serializer>`: accepts the shorthand `json` or `pickle`, or a dotted import path. Defaults to `rq.serializers.PickleSerializer`.

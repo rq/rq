@@ -178,6 +178,7 @@ def import_attribute(name: str) -> Callable[..., Any]:
 
     Raises:
         ValueError: If no module is found or invalid attribute name.
+        ImportError: If the module is found, but importing it fails.
 
     Returns:
         Any: An attribute (normally a Callable)
@@ -190,7 +191,11 @@ def import_attribute(name: str) -> Callable[..., Any]:
             module_name = '.'.join(module_name_bits)
             module = importlib.import_module(module_name)
             break
-        except ImportError:
+        except ModuleNotFoundError as e:
+            # Only fall back when the dotted path itself can't be imported. If the module
+            # exists but one of its own imports is missing, let the original error surface.
+            if e.name != module_name and not module_name.startswith(f'{e.name}.'):
+                raise
             attribute_bits.insert(0, module_name_bits.pop())
 
     if module is None:

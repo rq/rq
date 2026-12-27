@@ -7,7 +7,7 @@ RQ (_Redis Queue_) is a simple Python library for queueing jobs and processing
 them in the background with workers. It is backed by Redis/Valkey and is designed
 to have a low barrier to entry. It integrates easily with your web or application stack.
 
-RQ requires Redis >= 5 or Valkey >= 7.2.
+RQ requires Redis >= 6.2 or Valkey >= 7.2.
 
 ## Getting Started
 
