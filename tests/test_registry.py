@@ -986,15 +986,18 @@ class TestStartedJobRegistry(RQTestCase):
         self.assertTrue(strict.is_deferred)
 
     def test_cleanup_with_one_connection_and_immediate_expiry(self):
-        jobs = [self.queue.enqueue(say_hello, failure_ttl=0) for _ in range(2)]
-        child = self.queue.enqueue(say_hello, depends_on=Dependency(jobs=[jobs[1]], allow_failure=True))
+        jobs = [self.queue.enqueue(say_hello, failure_ttl=0) for _ in range(3)]
+        child = self.queue.enqueue(say_hello, depends_on=Dependency(jobs=jobs[1:], allow_failure=True))
         for index, job in enumerate(jobs):
             self.queue.remove(job.id)
             job.set_status(JobStatus.STARTED)
             self.connection.zadd(self.registry.key, {f'{job.id}:execution': index + 1})
 
         with Redis(max_connections=1, **get_connection_kwargs(self.connection)) as connection:
-            StartedJobRegistry(connection=connection).cleanup()
+            registry = StartedJobRegistry(connection=connection)
+            registry.cleanup(timestamp=2)
+            self.assertTrue(child.is_deferred)
+            registry.cleanup()
 
         self.assertEqual(self.connection.exists(*(job.key for job in jobs)), 0)
         self.assertEqual(self.queue.get_job_ids(), [child.id])

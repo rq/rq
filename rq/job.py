@@ -735,7 +735,7 @@ class Job:
         """
         parsed_ids = [parse_job_id(job_id) for job_id in job_ids]
         # WATCH already holds a connection. A nested pipeline would need a second one.
-        if isinstance(connection, Pipeline) and connection.watching:
+        if isinstance(connection, Pipeline) and connection.watching and not connection.explicit_transaction:
             results = [connection.hgetall(cls.key_for(job_id)) for job_id in parsed_ids]
         else:
             with connection.pipeline() as pipeline:
