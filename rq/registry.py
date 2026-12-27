@@ -299,14 +299,10 @@ class StartedJobRegistry(BaseRegistry):
                 return
 
             queue = self.get_queue()
-            processed_jobs = []
-            failed_jobs = []
-            failed_job_ids: set[str] = set()
+            retried_jobs = []
 
             with self.connection.pipeline() as pipeline:
                 for job_id in job_ids:
-                    if job_id in failed_job_ids:
-                        continue
                     try:
                         job = self.job_class.fetch(job_id, connection=self.connection, serializer=self.serializer)
                     except NoSuchJobError:
@@ -335,32 +331,39 @@ class StartedJobRegistry(BaseRegistry):
 
                     if retry:
                         job.retry(queue, pipeline)
+                        retried_jobs.append(job)
                     else:
                         exc_string = (
                             f'Moved to {FailedJobRegistry.__name__}, due to {AbandonedJobError.__name__}, at {now()}'
                         )
                         logger.warning('%s cleanup: %s %s', self.__class__.__name__, job.id, exc_string)
-                        record_job_failure(job, exc_string, pipeline)
-                        # The current failure already blocks strict dependents. Earlier failures
-                        # in this batch still look STARTED in Redis, so skip them in the check.
-                        queue.enqueue_dependents(job, exclude_job_id=failed_job_ids, refresh_job_status=False)
-                        failed_job_ids.add(job.id)
-                        failed_jobs.append((job, exc_string))
-
-                    processed_jobs.append(job)
+                        self._fail_abandoned_job(job, queue, exc_string)
 
                 pipeline.zremrangebyscore(self.key, 0, score)
                 pipeline.execute()
 
-            # Fire failed webhooks only after the terminal failures are persisted.
-            for failed_job, exc_string in failed_jobs:
-                failed_job.send_webhooks(JobStatus.FAILED, exc_string=exc_string)
-
             # Release only after the commit, so promotion sees each job's persisted status.
-            for job in processed_jobs:
+            for job in retried_jobs:
                 release_slot(job)
         finally:
             self.connection.delete(self.cleanup_lock_key)
+
+    def _fail_abandoned_job(self, job: Job, queue: Queue, exc_string: str) -> None:
+        # Commit each failure with its ready dependents so the next parent sees it.
+        job._status = JobStatus.FAILED
+        ready: dict[str, list[str]] = {}
+
+        def fail(pipe: Pipeline) -> None:
+            nonlocal ready
+            ready = queue.move_dependents_to_ready(job, pipeline=pipe, refresh_job_status=False)
+            if not pipe.explicit_transaction:
+                pipe.multi()
+            record_job_failure(job, exc_string, pipe)
+
+        self.connection.transaction(fail, job.dependents_key)
+        queue.enqueue_ready_jobs_by_queue(ready)
+        job.send_webhooks(JobStatus.FAILED, exc_string=exc_string)
+        release_slot(job)
 
     def add_execution(self, execution: Execution, pipeline: Pipeline, ttl: int = 0, xx: bool = False) -> int:
         """Adds an execution to a registry with expiry time of now + ttl, unless it's -1 which is set to +inf

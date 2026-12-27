@@ -970,9 +970,16 @@ class TestStartedJobRegistry(RQTestCase):
         # A second expired execution must not release the strict dependent.
         self.connection.zadd(self.registry.key, {f'{parents[0].id}:other': 2})
 
-        self.registry.cleanup()
+        statuses_at_enqueue = []
 
-        self.assertTrue(all(parent.is_failed for parent in parents))
+        def pause_enqueue(_job_ids):
+            statuses_at_enqueue.extend(parent.get_status() for parent in parents)
+
+        with mock.patch.object(ReadyJobRegistry, 'enqueue_jobs', side_effect=pause_enqueue):
+            self.registry.cleanup()
+
+        self.assertEqual(statuses_at_enqueue, [JobStatus.FAILED, JobStatus.FAILED])
+        self.queue.ready_job_registry.cleanup()
         self.assertEqual(self.queue.get_job_ids(), [child.id])
         self.assertTrue(strict.is_deferred)
 

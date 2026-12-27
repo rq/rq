@@ -1500,7 +1500,7 @@ class Queue:
         self,
         job: Job,
         pipeline: Pipeline | None = None,
-        exclude_job_id: str | set[str] | None = None,
+        exclude_job_id: str | None = None,
         refresh_job_status: bool = True,
     ) -> dict[str, list[str]]:
         """Move the given job's eligible dependents from deferred to ready.
@@ -1516,7 +1516,7 @@ class Queue:
         Args:
             job: The job whose dependents to process.
             pipeline: Optional caller-owned pipeline.
-            exclude_job_id: Dependency ID or IDs to omit from the status check.
+            exclude_job_id: Skip a specific dependent id.
             refresh_job_status: Whether to refresh dependent status during dependency check.
 
         Returns:
@@ -1636,14 +1636,14 @@ class Queue:
     def enqueue_dependents(
         self,
         job: Job,
-        exclude_job_id: str | set[str] | None = None,
+        exclude_job_id: str | None = None,
         refresh_job_status: bool = True,
     ) -> dict[str, list[str]]:
         """Move the given job's eligible dependents to ready and enqueue them.
 
         Args:
             job: The job whose dependents to process.
-            exclude_job_id: Dependency ID or IDs to omit from the status check.
+            exclude_job_id: Skip a specific dependent id.
             refresh_job_status: Whether to refresh dependent status during dependency check.
 
         Returns:

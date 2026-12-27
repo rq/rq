@@ -1844,7 +1844,7 @@ class Job:
         self,
         parent_job: Job | None = None,
         pipeline: Pipeline | None = None,
-        exclude_job_id: str | set[str] | None = None,
+        exclude_job_id: str | None = None,
         refresh_job_status: bool = True,
     ) -> bool:
         """Returns a boolean indicating if all of this job's dependencies are `FINISHED`
@@ -1859,7 +1859,7 @@ class Job:
         Args:
             parent_job (Optional[Job], optional): The parent Job. Defaults to None.
             pipeline (Optional[Pipeline], optional): The Redis' pipeline. Defaults to None.
-            exclude_job_id: Dependency ID or IDs to omit from the status check.
+            exclude_job_id (Optional[str], optional): Whether to exclude the job id. Defaults to None.
             refresh_job_status (bool): whether to refresh job status when checking for dependencies. Defaults to True.
 
         Returns:
@@ -1873,9 +1873,8 @@ class Job:
         dependencies_ids = {_id.decode() for _id in connection.smembers(self.dependencies_key)}
 
         if exclude_job_id:
-            excluded_ids = {exclude_job_id} if isinstance(exclude_job_id, str) else exclude_job_id
-            dependencies_ids.difference_update(excluded_ids)
-            if parent_job and parent_job.id in excluded_ids:
+            dependencies_ids.discard(exclude_job_id)
+            if parent_job and parent_job.id == exclude_job_id:
                 parent_job = None
 
         if parent_job:
