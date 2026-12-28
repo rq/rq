@@ -392,7 +392,7 @@ class Queue:
     def get_job_ids(self, offset: int = 0, length: int = -1) -> list[str]:
         """Returns a slice of job IDs in the queue.
 
-        A length of 0 returns an empty list.
+        A length of 0 returns an empty list. Negative offsets count from the tail.
 
         Args:
             offset (int, optional): The offset. Defaults to 0.
@@ -407,6 +407,9 @@ class Queue:
         start = offset
         if length >= 0:
             end = offset + (length - 1)
+            # LRANGE counts negative indexes from the tail, but 0 is the head.
+            if offset < 0 and end >= 0:
+                end = -1
         else:
             end = length
         job_ids = [as_text(job_id) for job_id in self.connection.lrange(self.key, start, end)]

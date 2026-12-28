@@ -188,6 +188,16 @@ class TestQueue(RQTestCase):
         job.delete()
         self.assertEqual(q.job_ids, [])
 
+    def test_job_ids_from_tail(self):
+        q = Queue(connection=self.connection)
+        self.connection.rpush(q.key, 'a', 'b', 'c', 'd')
+
+        self.assertEqual(q.get_job_ids(offset=-2, length=1), ['c'])
+        self.assertEqual(q.get_job_ids(offset=-2, length=2), ['c', 'd'])
+        self.assertEqual(q.get_job_ids(offset=-2, length=3), ['c', 'd'])
+        self.assertEqual(q.get_job_ids(offset=-1, length=2), ['d'])
+        self.assertEqual(q.get_job_ids(offset=-2, length=0), [])
+
     def test_compact(self):
         """Queue.compact() removes non-existing jobs."""
         q = Queue(connection=self.connection)
