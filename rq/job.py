@@ -1439,8 +1439,8 @@ class Job:
         if self.group_id:
             from .group import Group
 
-            group = Group.fetch(self.group_id, self.connection)
-            group.delete_job(self.id, pipeline=pipeline)
+            # No fetch: Redis removes a group's key with its last job, so the group may no longer exist
+            Group(self.connection, name=self.group_id).delete_job(self.id, pipeline=pipeline)
 
         connection.delete(self.key, self.dependents_key, self.dependencies_key, Result.get_key(self.id))
 
