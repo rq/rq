@@ -217,6 +217,11 @@ class UnicodeStringObject:
 
 
 class ClassWithAStaticMethod:
+    class Nested:
+        @staticmethod
+        def static_method():
+            return 'nested'
+
     @staticmethod
     def static_method():
         return "I'm a static method"
