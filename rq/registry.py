@@ -310,8 +310,12 @@ class StartedJobRegistry(BaseRegistry):
                         continue
 
                     # Leftover registry entries after success/failure are not abandoned
-                    # jobs. Only STARTED still means the worker died mid-request.
-                    if job.get_status(refresh=False) != JobStatus.STARTED:
+                    # jobs. STARTED means the worker died while running the job. QUEUED means
+                    # it may have died just before that, after taking the job off the queue.
+                    status = job.get_status(refresh=False)
+                    if status != JobStatus.STARTED and not (
+                        status == JobStatus.QUEUED and self._is_queued_job_lost(job, queue, score)
+                    ):
                         continue
 
                     # The work-horse died in another process, so there is no traceback to pass.
@@ -356,6 +360,26 @@ class StartedJobRegistry(BaseRegistry):
                 release_slot(job)
         finally:
             self.connection.delete(self.cleanup_lock_key)
+
+    def _is_queued_job_lost(self, job: Job, queue: Queue, timestamp: float) -> bool:
+        """Returns whether a QUEUED job with an expired execution can no longer be picked up.
+
+        A worker listening on multiple queues pops the job without leaving it in the intermediate
+        queue. If it dies before the job is marked STARTED, only the expired execution is left.
+
+        Args:
+            job (Job): The job, whose status is QUEUED
+            queue (Queue): The queue the job belongs to
+            timestamp (float): Unix timestamp up to which executions are considered expired
+        """
+        if queue.get_job_position(job.id) is not None:
+            return False
+        # IntermediateQueue.cleanup() takes care of these
+        if self.connection.lpos(queue.intermediate_queue_key, job.id) is not None:
+            return False
+        # The job may have been requeued and taken by another worker
+        active_entries = self.connection.zrangebyscore(self.key, f'({timestamp}', '+inf')
+        return job.id not in [self.parse_job_id(entry) for entry in active_entries]
 
     def add_execution(self, execution: Execution, pipeline: Pipeline, ttl: int = 0, xx: bool = False) -> int:
         """Adds an execution to a registry with expiry time of now + ttl, unless it's -1 which is set to +inf

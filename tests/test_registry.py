@@ -917,6 +917,64 @@ class TestStartedJobRegistry(RQTestCase):
         job.refresh()
         self.assertEqual(job.get_status(), JobStatus.FINISHED)
 
+    def _expire_execution_before_start(self, queues: list[Queue]) -> None:
+        """Take a job the way a worker does, up to the point where it dies before marking it STARTED."""
+        worker = Worker(queues, connection=self.connection)
+        result = worker.dequeue_job_and_maintain_ttl(None)
+        assert result
+        execution = worker.prepare_execution(result[0])
+        self.connection.zadd(self.registry.key, {execution.composite_key: 1})
+
+    def test_cleanup_recovers_job_lost_before_start(self):
+        """A job popped by a multi-queue worker that dies before starting it is retried, then failed."""
+        queues = [self.queue, Queue('other', connection=self.connection)]
+        job = self.queue.enqueue(say_hello, retry=Retry(max=1))
+
+        self._expire_execution_before_start(queues)
+        self.assertEqual(job.get_status(), JobStatus.QUEUED)
+        self.assertEqual(self.queue.get_job_ids(), [])
+        self.registry.cleanup()
+        self.assertEqual(job.get_status(), JobStatus.QUEUED)
+        self.assertEqual(self.queue.get_job_ids(), [job.id])
+
+        self._expire_execution_before_start(queues)
+        self.registry.cleanup()
+        self.assertEqual(job.get_status(), JobStatus.FAILED)
+        self.assertEqual(self.queue.get_job_ids(), [])
+        self.assertIn(job, FailedJobRegistry(connection=self.connection))
+
+    def test_cleanup_skips_queued_jobs_that_are_not_lost(self):
+        """An expired execution doesn't affect a QUEUED job that is waiting or held by another worker."""
+        failed_job_registry = FailedJobRegistry(connection=self.connection)
+        queues = [self.queue, Queue('other', connection=self.connection)]
+
+        with self.subTest('job is back in the queue'):
+            job = self.queue.enqueue(say_hello, retry=Retry(max=1))
+            self._expire_execution_before_start(queues)
+            self.queue.push_job_id(job.id)
+            self.registry.cleanup()
+            self.assertEqual(self.queue.get_job_ids(), [job.id])
+            self.assertNotIn(job, failed_job_registry)
+            self.queue.empty()
+
+        with self.subTest('job is in the intermediate queue'):
+            job = self.queue.enqueue(say_hello, retry=Retry(max=1))
+            self._expire_execution_before_start([self.queue])
+            self.registry.cleanup()
+            self.assertEqual(self.queue.intermediate_queue.get_job_ids(), [job.id])
+            self.assertEqual(self.queue.get_job_ids(), [])
+            self.assertNotIn(job, failed_job_registry)
+            self.queue.intermediate_queue.remove(job.id)
+
+        with self.subTest('job has an active execution'):
+            job = self.queue.enqueue(say_hello, retry=Retry(max=1))
+            self._expire_execution_before_start(queues)
+            Worker(queues, connection=self.connection).prepare_execution(job)
+            self.registry.cleanup()
+            self.assertEqual(self.queue.get_job_ids(), [])
+            self.assertIn(job, self.registry)
+            self.assertNotIn(job, failed_job_registry)
+
     def test_overlapping_cleanups_retry_job_once(self):
         """A cleanup that starts while another is running does not retry the same job again."""
         job = Job.create(
