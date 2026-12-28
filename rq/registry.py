@@ -294,7 +294,8 @@ class StartedJobRegistry(BaseRegistry):
             return
 
         try:
-            job_ids = self.get_expired_job_ids(score)
+            # A job can have several expired executions, but must only be handled once
+            job_ids = list(dict.fromkeys(self.get_expired_job_ids(score)))
             if not job_ids:
                 return
 
@@ -372,6 +373,9 @@ class StartedJobRegistry(BaseRegistry):
             queue (Queue): The queue the job belongs to
             timestamp (float): Unix timestamp up to which executions are considered expired
         """
+        # The job may have been enqueued to another queue since
+        if job.origin != self.name:
+            return False
         if queue.get_job_position(job.id) is not None:
             return False
         # IntermediateQueue.cleanup() takes care of these

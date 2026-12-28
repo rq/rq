@@ -975,6 +975,35 @@ class TestStartedJobRegistry(RQTestCase):
             self.assertIn(job, self.registry)
             self.assertNotIn(job, failed_job_registry)
 
+    def test_cleanup_handles_job_with_multiple_expired_executions_once(self):
+        """A job with several expired executions is only retried once."""
+        for status in (JobStatus.QUEUED, JobStatus.STARTED):
+            with self.subTest(status=status):
+                job = Job.create(
+                    say_hello, connection=self.connection, origin=self.queue.name, status=status, retry=Retry(max=2)
+                )
+                job.save()
+                self.connection.zadd(self.registry.key, {f'{job.id}:execution_1': 1, f'{job.id}:execution_2': 2})
+
+                self.registry.cleanup()
+
+                self.assertEqual(self.queue.get_job_ids(), [job.id])
+                self.assertEqual(self.registry.get_job_ids(cleanup=False), [])
+                self.queue.empty()
+
+    def test_cleanup_skips_job_enqueued_to_another_queue(self):
+        """An expired execution doesn't move a QUEUED job back from the queue it was enqueued to since."""
+        other_queue = Queue('other', connection=self.connection)
+        job = self.queue.enqueue(say_hello, retry=Retry(max=1))
+        self._expire_execution_before_start([self.queue, other_queue])
+        other_queue.enqueue_job(job)
+
+        self.registry.cleanup()
+
+        self.assertEqual(self.queue.get_job_ids(), [])
+        self.assertEqual(other_queue.get_job_ids(), [job.id])
+        self.assertEqual(Job.fetch(job.id, connection=self.connection).origin, other_queue.name)
+
     def test_overlapping_cleanups_retry_job_once(self):
         """A cleanup that starts while another is running does not retry the same job again."""
         job = Job.create(
