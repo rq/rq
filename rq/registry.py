@@ -382,8 +382,11 @@ class StartedJobRegistry(BaseRegistry):
         if self.connection.lpos(queue.intermediate_queue_key, job.id) is not None:
             return False
         # The job may have been requeued and taken by another worker
-        active_entries = self.connection.zrangebyscore(self.key, f'({timestamp}', '+inf')
-        return job.id not in [self.parse_job_id(entry) for entry in active_entries]
+        for execution_id in job.execution_registry.get_execution_ids():
+            expiry = self.connection.zscore(self.key, f'{job.id}:{execution_id}')
+            if expiry is not None and expiry > timestamp:
+                return False
+        return True
 
     def add_execution(self, execution: Execution, pipeline: Pipeline, ttl: int = 0, xx: bool = False) -> int:
         """Adds an execution to a registry with expiry time of now + ttl, unless it's -1 which is set to +inf
