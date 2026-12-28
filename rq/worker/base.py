@@ -58,7 +58,6 @@ from ..utils import (
     as_text,
     compact,
     decode_redis_hash,
-    ensure_job_list,
     get_connection_from_queues,
     get_version,
     import_job_class,
@@ -163,7 +162,7 @@ class BaseWorker:
         self.job_monitoring_interval = job_monitoring_interval
         self.maintenance_interval = maintenance_interval
 
-        queue_list = ensure_job_list(queues)
+        queue_list: list[str | Queue] = [queues] if isinstance(queues, (str, Queue)) else list(queues)
         if not connection:
             connection = get_connection_from_queues(queue_list)
 

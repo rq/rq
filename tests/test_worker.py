@@ -223,6 +223,15 @@ class TestWorker(RQTestCase):
         w = Worker([], connection=self.connection, worker_ttl=20)
         self.assertEqual(w.worker_ttl, 20)
 
+    def test_create_worker_does_not_read_single_queue_length(self):
+        queue = Queue('high', connection=self.connection)
+        with mock.patch.object(self.connection, 'llen', return_value=0) as llen:
+            worker = Worker(queue)
+
+        llen.assert_not_called()
+        self.assertEqual(worker.queues, [queue])
+        self.assertIs(worker.connection, self.connection)
+
     def test_create_worker_from_queue_iterator(self):
         queues = [Queue(name, connection=self.connection) for name in ('high', 'low')]
 
