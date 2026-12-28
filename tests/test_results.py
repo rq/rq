@@ -480,3 +480,14 @@ class TestResult(RQTestCase):
         self.assertEqual(result.return_value, 1)
         self.assertGreaterEqual(blocked_for, 1.5)
         self.assertLess(blocked_for, 5)
+        
+    def test_blocking_result_with_resp3(self):
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(say_hello)
+        Result.create(job, Result.Type.SUCCESSFUL, ttl=10, return_value=1)
+        kwargs = {**self.connection.connection_pool.connection_kwargs, 'protocol': 3}
+        client = Redis(connection_pool=ConnectionPool(**kwargs))
+        self.addCleanup(client.connection_pool.disconnect)
+        job = Job.fetch(job.id, connection=client)
+
+        self.assertEqual(job.latest_result(timeout=1).return_value, 1)

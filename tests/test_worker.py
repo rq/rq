@@ -1822,16 +1822,30 @@ class WorkerShutdownTestCase(TimeoutTestCase, RQTestCase):
             subprocess_pid = int(f.read().strip())
         self.assertTrue(psutil.pid_exists(subprocess_pid))
 
+        horse_pid = w._horse_pid
         execution = w.prepare_execution(job)
         with mock.patch.object(w, 'handle_work_horse_killed', wraps=w.handle_work_horse_killed) as mocked:
             w.monitor_work_horse(job, queue, execution)
             self.assertEqual(mocked.call_count, 1)
+            called_job, retpid, ret_val, rusage = mocked.call_args.args
+            self.assertEqual(called_job, job)
+            self.assertEqual(retpid, horse_pid)
+            self.assertIsNotNone(ret_val)
+            self.assertTrue(os.WIFSIGNALED(ret_val))
+            self.assertEqual(os.WTERMSIG(ret_val), signal.SIGKILL)
+            self.assertIsNotNone(rusage)
         fudge_factor = 1
         total_time = w.job_monitoring_interval + 65 + fudge_factor
 
         right_now = now()
         self.assertLess((now() - right_now).total_seconds(), total_time)
         self.assertEqual(job.get_status(), JobStatus.FAILED)
+        result = job.latest_result()
+        self.assertIsNotNone(result)
+        self.assertEqual(
+            result.exc_string,
+            f'Work-horse terminated unexpectedly; waitpid returned {ret_val} (signal {int(signal.SIGKILL)}); ',
+        )
         failed_job_registry = FailedJobRegistry(queue=fooq)
         self.assertIn(job, failed_job_registry)
         self.assertEqual(fooq.count, 0)
