@@ -480,7 +480,7 @@ class TestResult(RQTestCase):
         self.assertEqual(result.return_value, 1)
         self.assertGreaterEqual(blocked_for, 1.5)
         self.assertLess(blocked_for, 5)
-        
+
     def test_blocking_result_with_resp3(self):
         queue = Queue(connection=self.connection)
         job = queue.enqueue(say_hello)
