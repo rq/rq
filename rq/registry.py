@@ -382,8 +382,8 @@ class StartedJobRegistry(BaseRegistry):
         if self.connection.lpos(queue.intermediate_queue_key, job.id) is not None:
             return False
         # The job may have been requeued and taken by another worker
-        for execution_id in job.execution_registry.get_execution_ids():
-            expiry = self.connection.zscore(self.key, f'{job.id}:{execution_id}')
+        for execution_id in self.connection.zrange(job.execution_registry.key, 0, -1):
+            expiry = self.connection.zscore(self.key, f'{job.id}:{as_text(execution_id)}')
             if expiry is not None and expiry > timestamp:
                 return False
         return True

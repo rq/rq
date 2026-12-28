@@ -975,6 +975,16 @@ class TestStartedJobRegistry(RQTestCase):
             self.assertIn(job, self.registry)
             self.assertNotIn(job, failed_job_registry)
 
+        with self.subTest('job has an execution that is active at the given timestamp'):
+            job = self.queue.enqueue(say_hello, retry=Retry(max=1))
+            self.queue.empty()
+            job.save()
+            self.connection.zadd(self.registry.key, {f'{job.id}:execution_1': 700, f'{job.id}:execution_2': 900})
+            self.connection.zadd(job.execution_registry.key, {'execution_1': 760, 'execution_2': 960})
+            self.registry.cleanup(timestamp=800)
+            self.assertEqual(self.queue.get_job_ids(), [])
+            self.assertNotIn(job, failed_job_registry)
+
     def test_cleanup_handles_job_with_multiple_expired_executions_once(self):
         """A job with several expired executions is only retried once."""
         for status in (JobStatus.QUEUED, JobStatus.STARTED):
