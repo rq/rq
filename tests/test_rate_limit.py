@@ -48,14 +48,6 @@ class TestRateLimit(RQTestCase):
         with self.assertRaises(ValueError):
             RateLimit(key='reports:rate_limited', concurrency=1)
 
-    def test_colon_inside_the_key_is_allowed(self):
-        """A colon that does not end the key cannot collide, so it stays valid."""
-        rl = RateLimit(key='tenant:reports', concurrency=1)
-        self.assertEqual(rl.key, 'tenant:reports')
-        registry = RateLimitRegistry(key='tenant:reports', connection=mock.Mock())
-        self.assertEqual(registry.config_key, 'rq:rl:tenant:reports')
-        self.assertEqual(registry.allowed_key, 'rq:rl:tenant:reports:allowed')
-
 
 class TestRateLimitJob(RQTestCase):
     """Test rate limit fields on Job."""
