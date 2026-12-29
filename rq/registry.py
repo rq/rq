@@ -3,6 +3,7 @@ from __future__ import annotations
 import calendar
 import logging
 import warnings
+from collections import defaultdict
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
@@ -294,16 +295,18 @@ class StartedJobRegistry(BaseRegistry):
             return
 
         try:
-            job_ids = self.get_expired_job_ids(score)
-            if not job_ids:
+            # A job can have several expired executions, but must only be handled once
+            entries_by_job_id: dict[str, list[str]] = defaultdict(list)
+            for entry in self.connection.zrangebyscore(self.key, 0, score):
+                entries_by_job_id[self.parse_job_id(entry)].append(as_text(entry))
+            if not entries_by_job_id:
                 return
 
             queue = self.get_queue()
-            processed_jobs = []
-            failed_jobs = []
+            failed_jobs: list[tuple[Job, str]] = []
 
-            with self.connection.pipeline() as pipeline:
-                for job_id in job_ids:
+            try:
+                for job_id, entries in entries_by_job_id.items():
                     try:
                         job = self.job_class.fetch(job_id, connection=self.connection, serializer=self.serializer)
                     except NoSuchJobError:
@@ -313,6 +316,9 @@ class StartedJobRegistry(BaseRegistry):
                     # jobs. Only STARTED still means the worker died mid-request.
                     if job.get_status(refresh=False) != JobStatus.STARTED:
                         continue
+
+                    # Callbacks may change the job, so remember which run was abandoned
+                    abandoned_run = self._get_run(job)
 
                     # The work-horse died in another process, so there is no traceback to pass.
                     # A raising callback must not abort the batch, so log and swallow it.
@@ -328,34 +334,94 @@ class StartedJobRegistry(BaseRegistry):
                     if exception_handlers:
                         call_exception_handlers(exception_handlers, job, AbandonedJobError, AbandonedJobError(), None)
 
-                    retry = job.retries_left and job.retries_left > 0
+                    exc_string = self._handle_abandoned_job(job, abandoned_run, entries, score, queue)
+                    if exc_string:
+                        failed_jobs.append((job, exc_string))
 
-                    if retry:
+                self.connection.zremrangebyscore(self.key, 0, score)
+            finally:
+                # Webhooks can be slow, so fire them only after all jobs are handled. Jobs that are
+                # already failed won't be seen by the next cleanup, so do it even if a later one raises.
+                for failed_job, exc_string in failed_jobs:
+                    failed_job.send_webhooks(JobStatus.FAILED, exc_string=exc_string)
+        finally:
+            self.connection.delete(self.cleanup_lock_key)
+
+    @staticmethod
+    def _get_run(job: Job) -> tuple:
+        """Returns the values that change when the job is run again, moved or replaced by one with the same ID."""
+        return job.origin, job.enqueued_at, job.started_at
+
+    def _handle_abandoned_job(
+        self, job: Job, abandoned_run: tuple, entries: list[str], timestamp: float, queue: Queue
+    ) -> str:
+        """Retries or fails an abandoned job, unless it was changed in Redis since it was fetched.
+
+        Args:
+            job (Job): The abandoned job
+            abandoned_run (tuple): The job's `_get_run()` when it was fetched
+            entries (list[str]): The job's expired registry entries
+            timestamp (float): Unix timestamp up to which entries are considered expired
+            queue (Queue): The queue the job belongs to
+
+        Returns:
+            exc_string (str): The failure reason, empty if the job wasn't failed
+        """
+        retries_left = job.retries_left
+        # A callback may have set another status, or marked the job as failed through another instance
+        expected_statuses = (JobStatus.STARTED, JobStatus.FAILED, job.get_status(refresh=False))
+        dependent_job_ids_by_queue: dict[str, list[str]] = {}
+        exc_string = ''
+        # Cache the version, so that enqueueing doesn't need a second connection while the pipeline holds one
+        queue.get_redis_server_version()
+
+        with self.connection.pipeline() as pipeline:
+            while True:
+                try:
+                    pipeline.watch(job.key, job.dependents_key)
+                    current_job = self.job_class(job.id, connection=self.connection, serializer=self.serializer)
+                    try:
+                        current_job.restore(pipeline.hgetall(job.key))
+                    except NoSuchJobError:
+                        return ''
+                    if self._get_run(current_job) != abandoned_run:
+                        return ''
+                    if current_job.get_status(refresh=False) not in expected_statuses:
+                        return ''
+                    # A late heartbeat also writes to the job, so one that arrives after this aborts the commit
+                    expiries = [cast('float | None', pipeline.zscore(self.key, entry)) for entry in entries]
+                    if any(expiry is not None and expiry > timestamp for expiry in expiries):
+                        return ''
+
+                    if retries_left and retries_left > 0:
+                        pipeline.multi()
                         job.retry(queue, pipeline)
                     else:
                         exc_string = (
                             f'Moved to {FailedJobRegistry.__name__}, due to {AbandonedJobError.__name__}, at {now()}'
                         )
-                        logger.warning('%s cleanup: %s %s', self.__class__.__name__, job.id, exc_string)
+                        # Dependents are checked against the cached status, FAILED isn't persisted yet
+                        job._status = JobStatus.FAILED
+                        dependent_job_ids_by_queue = queue.move_dependents_to_ready(
+                            job, pipeline=pipeline, refresh_job_status=False
+                        )
+                        if not pipeline.explicit_transaction:
+                            pipeline.multi()
                         record_job_failure(job, exc_string, pipeline)
-                        # Use the cached status: FAILED is still buffered in the pipeline.
-                        queue.enqueue_dependents(job, refresh_job_status=False)
-                        failed_jobs.append((job, exc_string))
 
-                    processed_jobs.append(job)
+                    pipeline.zrem(self.key, *entries)
+                    pipeline.execute()
+                    break
+                except WatchError:
+                    job.retries_left = retries_left
 
-                pipeline.zremrangebyscore(self.key, 0, score)
-                pipeline.execute()
+        if exc_string:
+            logger.warning('%s cleanup: %s %s', self.__class__.__name__, job.id, exc_string)
+            queue.enqueue_ready_jobs_by_queue(dependent_job_ids_by_queue)
 
-            # Fire failed webhooks only after the terminal failures are persisted.
-            for failed_job, exc_string in failed_jobs:
-                failed_job.send_webhooks(JobStatus.FAILED, exc_string=exc_string)
-
-            # Release only after the commit, so promotion sees each job's persisted status.
-            for job in processed_jobs:
-                release_slot(job)
-        finally:
-            self.connection.delete(self.cleanup_lock_key)
+        # Release only after the commit, so promotion sees the job's persisted status.
+        release_slot(job)
+        return exc_string
 
     def add_execution(self, execution: Execution, pipeline: Pipeline, ttl: int = 0, xx: bool = False) -> int:
         """Adds an execution to a registry with expiry time of now + ttl, unless it's -1 which is set to +inf
