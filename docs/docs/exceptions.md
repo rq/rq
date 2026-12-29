@@ -95,8 +95,7 @@ def my_handler(job, *exc_info):
 ```python
 from exception_handlers import foo_handler
 
-w = Worker([q], exception_handlers=[foo_handler],
-           disable_default_exception_handler=True)
+w = Worker([q], exception_handlers=[foo_handler], disable_default_exception_handler=True)
 ```
 
 
