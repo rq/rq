@@ -25,6 +25,10 @@ class TestRepeat(RQTestCase):
         self.assertEqual(repeat.times, 4)
         self.assertEqual(repeat.intervals, [5, 10, 15])
 
+        # interval=None means repeat immediately, like the default
+        repeat = Repeat(times=2, interval=None)
+        self.assertEqual(repeat.intervals, [0])
+
         # Test validation errors
         # times must be at least 1
         self.assertRaises(ValueError, Repeat, times=0, interval=5)
@@ -59,10 +63,8 @@ class TestRepeat(RQTestCase):
         self.assertEqual(Repeat.get_interval(0, intervals), 7)
         self.assertEqual(Repeat.get_interval(1, intervals), 7)
 
-        # Test with empty intervals list (edge case that shouldn't happen in practice)
-        # This would cause an IndexError in get_interval
-        with self.assertRaises(IndexError):
-            Repeat.get_interval(0, [])
+        # No intervals means repeat immediately
+        self.assertEqual(Repeat.get_interval(0, []), 0)
 
     def test_persistence_of_repeat_data(self):
         """Repeat related data is stored and restored properly"""
