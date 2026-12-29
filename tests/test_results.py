@@ -330,6 +330,17 @@ class TestResult(RQTestCase):
         Result.create_failure(job, ttl=10, exc_string='exception')
         self.assertIsNone(job.return_value(refresh=True))
 
+    def test_refresh_invalidates_cached_result(self):
+        """A job that succeeds after a failure should expose the new result on refresh."""
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(say_hello)
+        Result.create_failure(job, ttl=10, exc_string='exception')
+        self.assertIsNone(job.return_value())
+
+        Result.create(job, Result.Type.SUCCESSFUL, ttl=10, return_value='hello')
+        job.refresh()
+        self.assertEqual(job.return_value(), 'hello')
+
     def test_job_return_value_sync(self):
         """Test job.return_value when queue.is_async=False"""
         queue = Queue(connection=self.connection, is_async=False)
