@@ -84,6 +84,7 @@ import unittest
 from rq import Queue
 from rq import push_connection, pop_connection
 
+
 class MyTest(unittest.TestCase):
     def setUp(self):
         push_connection(Redis())
@@ -104,7 +105,7 @@ automatic restart option allows workers and RQ to have a fault-tolerant connecti
 
 ```python
 SENTINEL: {
-    'INSTANCES':[('remote.host1.org', 26379), ('remote.host2.org', 26379), ('remote.host3.org', 26379)],
+    'INSTANCES': [('remote.host1.org', 26379), ('remote.host2.org', 26379), ('remote.host3.org', 26379)],
     'MASTER_NAME': 'master',
     'DB': 2,
     'USERNAME': 'redis-user',
@@ -113,7 +114,7 @@ SENTINEL: {
     'CONNECTION_KWARGS': {  # Eventual addition Redis connection arguments
         'ssl_ca_path': None,
     },
-    'SENTINEL_KWARGS': {    # Eventual Sentinels connections arguments
+    'SENTINEL_KWARGS': {  # Eventual Sentinels connections arguments
         'username': 'sentinel-user',
         'password': 'sentinel-secret',
     },
@@ -178,6 +179,6 @@ which means that the `decode_responses=True` argument of the Redis connection is
 from redis import Redis
 from rq import Queue
 
-conn = Redis(..., decode_responses=True) # This is not supported
+conn = Redis(..., decode_responses=True)  # This is not supported
 q = Queue(connection=conn)
 ```

@@ -44,7 +44,7 @@ from myapp import cleanup_temp_files, send_newsletter
 cron.register(
     cleanup_temp_files,
     queue_name='maintenance',
-    interval=1800  # 30 minutes in seconds
+    interval=1800,  # 30 minutes in seconds
 )
 
 # Send newsletter every Tuesday at 10:30 AM (cron string)
@@ -53,7 +53,7 @@ cron.register(
     queue_name='email',
     args=('weekly_digest',),
     kwargs={'template': 'newsletter.html'},
-    cron='30 10 * * 2'
+    cron='30 10 * * 2',
 )
 ```
 
@@ -159,7 +159,7 @@ register(
     queue_name='reports',
     args=('daily',),
     kwargs={'format': 'pdf', 'email': True},
-    interval=3600
+    interval=3600,
 )
 
 # Job with custom timeout and TTL settings
@@ -167,9 +167,9 @@ register(
     backup_files,
     queue_name='backup',
     cron='0 2 * * *',  # Daily at 2 AM
-    job_timeout=1800,    # 30 minutes max execution time
-    result_ttl=3600, # Keep results for 1 hour
-    failure_ttl=86400 # Keep failed jobs for 1 day
+    job_timeout=1800,  # 30 minutes max execution time
+    result_ttl=3600,  # Keep results for 1 hour
+    failure_ttl=86400,  # Keep failed jobs for 1 day
 )
 ```
 
@@ -182,8 +182,8 @@ import os
 from rq.cron import register
 from myapp.tasks import cleanup
 
-if os.getenv("ENABLE_CLEANUP") == "true":
-    register(cleanup, queue_name="maintenance", interval=600)
+if os.getenv('ENABLE_CLEANUP') == 'true':
+    register(cleanup, queue_name='maintenance', interval=600)
 ```
 
 ## Command Line Usage
@@ -234,24 +234,20 @@ redis_conn = Redis(host='localhost', port=6379, db=0)
 cron = CronScheduler(connection=redis_conn, logging_level='INFO')
 
 # Register jobs
-cron.register(
-    cleanup_database,
-    queue_name='maintenance',
-    interval=3600
-)
+cron.register(cleanup_database, queue_name='maintenance', interval=3600)
 
 cron.register(
     send_reports,
     queue_name='reports',
     args=('daily',),
-    cron='0 9 * * *'  # Daily at 9 AM
+    cron='0 9 * * *',  # Daily at 9 AM
 )
 
 # Start the scheduler (this will block until interrupted)
 try:
     cron.start()
 except KeyboardInterrupt:
-    print("Shutting down cron scheduler...")
+    print('Shutting down cron scheduler...')
 ```
 
 ## Monitoring Schedulers
@@ -272,7 +268,7 @@ connection = Redis()
 active_schedulers = CronScheduler.all(connection)
 
 for scheduler in active_schedulers:
-    print(f"{scheduler.name} (PID: {scheduler.pid})")
+    print(f'{scheduler.name} (PID: {scheduler.pid})')
 ```
 
 ### Fetching a Specific Scheduler

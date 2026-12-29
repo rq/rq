@@ -18,6 +18,7 @@ lengthy or blocking function:
 ```python
 import requests
 
+
 def count_words_at_url(url):
     resp = requests.get(url)
     return len(resp.text.split())
@@ -36,6 +37,7 @@ And enqueue the function call:
 
 ```python
 from my_module import count_words_at_url
+
 result = q.enqueue(count_words_at_url, 'https://python-rq.org')
 ```
 
