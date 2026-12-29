@@ -602,6 +602,7 @@ class ReadyJobRegistry(BaseRegistry):
           - if the job no longer exists, drop the stale registry entry;
           - if the job's status is no longer READY_TO_ENQUEUE under WATCH, remove the
             stale entry inside the watched transaction;
+          - if the job only became ready after fetch_many, leave it for a fresh read;
           - otherwise remove from the registry and enqueue atomically.
         """
         if not job_ids:
@@ -612,26 +613,27 @@ class ReadyJobRegistry(BaseRegistry):
 
         enqueued: list[Job] = []
         for job_id, job in zip(job_ids, fetched):
-            if job is None:
-                self.connection.zrem(self.key, job_id)
-                continue
-            if job.get_status(refresh=False) != JobStatus.READY_TO_ENQUEUE:
-                self.connection.zrem(self.key, job_id)
-                continue
             try:
                 with self.connection.pipeline() as pipe:
-                    pipe.watch(self.key, job.key)
+                    job_key = job.key if job is not None else self.job_class.key_for(job_id)
+                    pipe.watch(self.key, job_key)
 
                     # Claim check: this registry must still own the job id.
-                    if pipe.zscore(self.key, job.id) is None:
+                    if pipe.zscore(self.key, job_id) is None:
                         pipe.unwatch()
                         continue
 
-                    status = cast('bytes | str | None', pipe.hget(job.key, 'status'))
+                    status = cast('bytes | str | None', pipe.hget(job_key, 'status'))
                     if not status or JobStatus(as_text(status)) != JobStatus.READY_TO_ENQUEUE:
                         pipe.multi()
-                        self.remove(job, pipeline=pipe)
+                        self.remove(job_id, pipeline=pipe)
                         pipe.execute()
+                        continue
+
+                    # The bulk snapshot may predate a new ready registration for this ID.
+                    # Leave it for the next pass instead of dropping it or enqueueing stale data.
+                    if job is None or job.get_status(refresh=False) != JobStatus.READY_TO_ENQUEUE:
+                        pipe.unwatch()
                         continue
 
                     pipe.multi()

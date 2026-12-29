@@ -438,6 +438,34 @@ class TestReadyJobRegistry(RQTestCase):
         self.assertEqual(self.connection.zcard(self.registry.key), 0)
         self.assertEqual(queue.get_job_ids(), [])
 
+    def test_enqueue_jobs_preserves_jobs_that_became_ready_after_fetch(self):
+        """A stale bulk read must not remove a later ready registration for the same ID."""
+        queue = Queue(connection=self.connection)
+        fetch_many = Job.fetch_many
+
+        for stale_status in (None, JobStatus.CANCELED):
+            with self.subTest(stale_status=stale_status):
+                job = Job.create(
+                    say_hello, connection=self.connection, origin=queue.name, status=JobStatus.READY_TO_ENQUEUE
+                )
+                if stale_status is not None:
+                    job.save()
+                    self.connection.hset(job.key, 'status', stale_status.value)
+                self.registry.add(job)
+
+                def register_after_fetch(*args, **kwargs):
+                    snapshot = fetch_many(*args, **kwargs)
+                    job.save()
+                    self.registry.add(job)
+                    return snapshot
+
+                with mock.patch.object(Job, 'fetch_many', side_effect=register_after_fetch):
+                    self.assertEqual(self.registry.enqueue_jobs([job.id]), [])
+
+                self.assertIn(job.id, self.registry.get_job_ids(cleanup=False))
+                self.assertEqual(self.registry.cleanup(), [job])
+                self.assertEqual(queue.get_job_ids().count(job.id), 1)
+
     def test_enqueue_jobs_isolates_failures(self):
         """A failure on one job leaves it in the registry; other jobs still enqueue."""
         queue = Queue(connection=self.connection)
