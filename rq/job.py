@@ -40,6 +40,7 @@ from .utils import (
     as_text,
     decode_redis_hash,
     ensure_job_list,
+    execute_immediately,
     get_call_string,
     import_attribute,
     now,
@@ -432,9 +433,12 @@ class Job:
             self._status = self._fetch_status()
         return self._status
 
-    def _fetch_status(self) -> JobStatus:
-        """Reads the status stored in Redis without updating the cached status."""
-        status = self.connection.hget(self.key, 'status')
+    def _fetch_status(self, pipeline: Pipeline | None = None) -> JobStatus:
+        """Reads the status stored in Redis without updating the cached status.
+
+        A watching `pipeline` already holds a connection, so the status is read through it.
+        """
+        status = execute_immediately(self.connection, pipeline, 'HGET', self.key, 'status')
         if not status:
             raise InvalidJobOperation(f'Failed to retrieve status for job: {self.id}')
         return JobStatus(as_text(status))
@@ -1361,7 +1365,7 @@ class Job:
         registry: BaseRegistry
         # Read the stored status without overwriting the cached one, which the caller may have
         # already changed in `pipeline` (e.g. FINISHED or FAILED before deleting the job).
-        status = self._fetch_status()
+        status = self._fetch_status(pipeline)
         if status == JobStatus.FINISHED:
             from .registry import FinishedJobRegistry
 
@@ -1439,7 +1443,7 @@ class Job:
         if self.group_id:
             from .group import Group
 
-            group = Group.fetch(self.group_id, self.connection)
+            group = Group.fetch(self.group_id, self.connection, pipeline=pipeline)
             group.delete_job(self.id, pipeline=pipeline)
 
         connection.delete(self.key, self.dependents_key, self.dependencies_key, Result.get_key(self.id))

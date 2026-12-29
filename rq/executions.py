@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 from .defaults import FORMAT_KEY_PREFIX, RQ_KEY_PREFIX
 from .job import Job
 from .registry import BaseRegistry, StartedJobRegistry
-from .utils import as_text, current_timestamp, now, parse_composite_key
+from .utils import as_text, current_timestamp, execute_immediately, now, parse_composite_key
 
 WORKER_EXECUTIONS_KEY_TEMPLATE = FORMAT_KEY_PREFIX + ':worker:{0}:executions'
 
@@ -186,10 +186,11 @@ class ExecutionRegistry(BaseRegistry):
         """Remove an execution from registry."""
         return pipeline.zrem(self.key, execution.id)
 
-    def get_execution_ids(self, start: int = 0, end: int = -1) -> list[str]:
-        """Returns all executions IDs in registry"""
-        self.cleanup()
-        return [as_text(job_id) for job_id in self.connection.zrange(self.key, start, end)]
+    def get_execution_ids(self, start: int = 0, end: int = -1, pipeline: Pipeline | None = None) -> list[str]:
+        """Returns all executions IDs in registry. If `pipeline` is watching, its connection is used."""
+        execute_immediately(self.connection, pipeline, 'ZREMRANGEBYSCORE', self.key, 0, current_timestamp())
+        execution_ids = execute_immediately(self.connection, pipeline, 'ZRANGE', self.key, start, end)
+        return [as_text(execution_id) for execution_id in execution_ids]
 
     def get_executions(self, start: int = 0, end: int = -1) -> list[Execution]:
         """Returns all executions IDs in registry"""
@@ -207,9 +208,11 @@ class ExecutionRegistry(BaseRegistry):
         heartbeat without all of its fields. Deletion must not depend on reading it, so only
         worker_name is read, and only to clean up the worker's execution index.
         """
-        for execution_id in self.get_execution_ids():
+        for execution_id in self.get_execution_ids(pipeline=pipeline):
             execution = Execution(id=execution_id, job_id=self.job_id, connection=self.connection)
-            execution.worker_name = as_text(self.connection.hget(execution.key, 'worker_name') or b'')
+            execution.worker_name = as_text(
+                execute_immediately(self.connection, pipeline, 'HGET', execution.key, 'worker_name') or b''
+            )
             execution.delete(pipeline=pipeline, job=job)
         pipeline.delete(self.key)
 

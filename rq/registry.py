@@ -319,6 +319,7 @@ class StartedJobRegistry(BaseRegistry):
 
                     # Callbacks may change the job, so remember which run was abandoned
                     abandoned_run = self._get_run(job)
+                    fetched_meta = job._serialize_meta()
 
                     # The work-horse died in another process, so there is no traceback to pass.
                     # A raising callback must not abort the batch, so log and swallow it.
@@ -334,9 +335,13 @@ class StartedJobRegistry(BaseRegistry):
                     if exception_handlers:
                         call_exception_handlers(exception_handlers, job, AbandonedJobError, AbandonedJobError(), None)
 
-                    exc_string = self._handle_abandoned_job(job, abandoned_run, entries, score, queue)
+                    exc_string = self._handle_abandoned_job(job, abandoned_run, fetched_meta, entries, score, queue)
+                    if exc_string is None:
+                        continue
                     if exc_string:
                         failed_jobs.append((job, exc_string))
+                    # Release only after the commit, so promotion sees the job's persisted status.
+                    release_slot(job)
 
                 self.connection.zremrangebyscore(self.key, 0, score)
             finally:
@@ -353,25 +358,34 @@ class StartedJobRegistry(BaseRegistry):
         return job.origin, job.enqueued_at, job.started_at
 
     def _handle_abandoned_job(
-        self, job: Job, abandoned_run: tuple, entries: list[str], timestamp: float, queue: Queue
-    ) -> str:
+        self,
+        job: Job,
+        abandoned_run: tuple,
+        fetched_meta: bytes,
+        entries: list[str],
+        timestamp: float,
+        queue: Queue,
+    ) -> str | None:
         """Retries or fails an abandoned job, unless it was changed in Redis since it was fetched.
 
         Args:
             job (Job): The abandoned job
             abandoned_run (tuple): The job's `_get_run()` when it was fetched
+            fetched_meta (bytes): The job's serialized meta when it was fetched
             entries (list[str]): The job's expired registry entries
             timestamp (float): Unix timestamp up to which entries are considered expired
             queue (Queue): The queue the job belongs to
 
         Returns:
-            exc_string (str): The failure reason, empty if the job wasn't failed
+            exc_string (str | None): The failure reason, empty if the job was retried, None if it was left alone
         """
         retries_left = job.retries_left
-        # A callback may have set another status, or marked the job as failed through another instance
-        expected_statuses = (JobStatus.STARTED, JobStatus.FAILED, job.get_status(refresh=False))
+        # A callback may have marked the job as failed
+        expected_statuses = (JobStatus.STARTED, JobStatus.FAILED)
         dependent_job_ids_by_queue: dict[str, list[str]] = {}
         exc_string = ''
+        # Retrying saves meta, so unless a callback changed it on `job`, keep what's stored by then
+        use_stored_meta = bool(retries_left) and job._serialize_meta() == fetched_meta
         # Cache the version, so that enqueueing doesn't need a second connection while the pipeline holds one
         queue.get_redis_server_version()
 
@@ -383,17 +397,22 @@ class StartedJobRegistry(BaseRegistry):
                     try:
                         current_job.restore(pipeline.hgetall(job.key))
                     except NoSuchJobError:
-                        return ''
+                        return None
                     if self._get_run(current_job) != abandoned_run:
-                        return ''
+                        return None
                     if current_job.get_status(refresh=False) not in expected_statuses:
-                        return ''
+                        return None
                     # A late heartbeat also writes to the job, so one that arrives after this aborts the commit
                     expiries = [cast('float | None', pipeline.zscore(self.key, entry)) for entry in entries]
                     if any(expiry is not None and expiry > timestamp for expiry in expiries):
-                        return ''
+                        return None
+                    # The worker came back and failed the job itself
+                    if current_job.get_status(refresh=False) == JobStatus.FAILED and None in expiries:
+                        return None
 
                     if retries_left and retries_left > 0:
+                        if use_stored_meta:
+                            job.meta, job._unreadable_meta = current_job.meta, current_job._unreadable_meta
                         pipeline.multi()
                         job.retry(queue, pipeline)
                     else:
@@ -419,8 +438,6 @@ class StartedJobRegistry(BaseRegistry):
             logger.warning('%s cleanup: %s %s', self.__class__.__name__, job.id, exc_string)
             queue.enqueue_ready_jobs_by_queue(dependent_job_ids_by_queue)
 
-        # Release only after the commit, so promotion sees the job's persisted status.
-        release_slot(job)
         return exc_string
 
     def add_execution(self, execution: Execution, pipeline: Pipeline, ttl: int = 0, xx: bool = False) -> int:
@@ -526,7 +543,7 @@ class StartedJobRegistry(BaseRegistry):
         # can have expired or lack fields, and only the key is needed here.
         execution_ids = [
             Execution(id=execution_id, job_id=job.id, connection=self.connection).composite_key
-            for execution_id in job.execution_registry.get_execution_ids()
+            for execution_id in job.execution_registry.get_execution_ids(pipeline=pipeline)
         ]
         if execution_ids:
             connection.zrem(self.key, *execution_ids)
