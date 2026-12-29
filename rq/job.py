@@ -607,12 +607,12 @@ class Job:
         This includes the `_func_name`, `_instance`, `_args` and `_kwargs`
 
         Raises:
-            DeserializationError: Cathes any deserialization error (since serializers are generic)
+            DeserializationError: Catches any deserialization error (since serializers are generic)
         """
         try:
             self._func_name, self._instance, self._args, self._kwargs = self.serializer.loads(self.data)
         except Exception as e:
-            raise DeserializationError() from e
+            raise DeserializationError(f'{type(e).__name__}: {e}') from e
 
     @property
     def data(self) -> bytes:

@@ -81,6 +81,16 @@ class TestJob(RQTestCase):
         with self.assertRaises(DeserializationError):
             job.kwargs
 
+    def test_deserialization_error_message(self):
+        """DeserializationError shows the serializer's original error."""
+        job = Job.create(fixtures.say_hello, serializer=JSONSerializer, connection=self.connection)
+        job.data = b'invalid'
+
+        with self.assertRaises(DeserializationError) as context:
+            job.func_name
+        self.assertEqual(str(context.exception), 'JSONDecodeError: Expecting value: line 1 column 1 (char 0)')
+        self.assertIsInstance(context.exception.__cause__, json.JSONDecodeError)
+
     def test_create_param_errors(self):
         """Creation of jobs may result in errors"""
         self.assertRaises(TypeError, Job.create, fixtures.say_hello, args='string')
