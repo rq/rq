@@ -215,6 +215,26 @@ class TestQueue(RQTestCase):
         queue.enqueue(echo, 'hidden')
         self.assertEqual(queue.get_jobs(), [])
 
+    def test_get_jobs_respects_instance_fetch_job(self):
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(echo, 'hidden')
+
+        with patch.object(queue, 'fetch_job', return_value=None) as fetch_job:
+            self.assertEqual(queue.get_jobs(), [])
+            fetch_job.assert_called_once_with(job.id)
+
+    def test_get_jobs_removes_expired_job_with_saved_meta(self):
+        queue = Queue(connection=self.connection)
+        first = queue.enqueue(echo, 'first')
+        expired = queue.enqueue(echo, 'expired')
+        last = queue.enqueue(echo, 'last')
+        # A late metadata update can recreate the hash after the job expires.
+        self.connection.delete(expired.key)
+        expired.save_meta()
+
+        self.assertEqual(queue.get_jobs(), [first, last])
+        self.assertEqual(queue.job_ids, [first.id, last.id])
+
     def test_compact(self):
         """Queue.compact() removes non-existing jobs."""
         q = Queue(connection=self.connection)

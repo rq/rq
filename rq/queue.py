@@ -425,13 +425,20 @@ class Queue:
         """
         job_ids = self.get_job_ids(offset, length)
         # Custom queues or job classes may override how individual jobs are fetched.
-        if type(self).fetch_job is not Queue.fetch_job or self.job_class is not Job:
+        default_fetch = type(self).fetch_job is Queue.fetch_job and 'fetch_job' not in vars(self)
+        if not default_fetch or self.job_class is not Job:
             return compact([self.fetch_job(job_id) for job_id in job_ids])
 
         jobs: list[Job] = []
         # Bound the number of full job hashes buffered in a single Redis pipeline.
         for batch in split_list(job_ids, 100):
-            fetched = self.job_class.fetch_many(batch, connection=self.connection, serializer=self.serializer)
+            try:
+                fetched = self.job_class.fetch_many(batch, connection=self.connection, serializer=self.serializer)
+            except NoSuchJobError:
+                # A partial job hash aborts fetch_many. Let fetch_job clean up stale IDs in this batch.
+                jobs.extend(compact([self.fetch_job(job_id) for job_id in batch]))
+                continue
+
             for job_id, job in zip(batch, fetched):
                 if job is None:
                     self.remove(job_id)
