@@ -350,33 +350,18 @@ class TestWorker(RQTestCase):
 
     def test_work_is_unreadable(self):
         """Unreadable jobs are put on the failed job registry."""
-        q = Queue(connection=self.connection)
-        self.assertEqual(q.count, 0)
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(div_by_zero, 3)
 
-        # NOTE: We have to fake this enqueueing for this test case.
-        # What we're simulating here is a call to a function that is not
-        # importable from the worker process.
-        job = Job.create(func=div_by_zero, args=(3,), origin=q.name, connection=self.connection)
-        job.save()
-
-        job_data = job.data
-        invalid_data = job_data.replace(b'div_by_zero', b'nonexisting')
-        assert job_data != invalid_data
+        # Simulate a function that the worker can't import
+        invalid_data = job.data.replace(b'div_by_zero', b'nonexisting')
+        self.assertNotEqual(job.data, invalid_data)
         self.connection.hset(job.key, 'data', zlib.compress(invalid_data))
 
-        # We use the low-level internal function to enqueue any data (bypassing
-        # validity checks)
-        q.push_job_id(job.id)
-
-        self.assertEqual(q.count, 1)
-
-        # All set, we're going to process it
-        w = Worker([q], connection=self.connection)
-        w.work(burst=True)  # should silently pass
-        self.assertEqual(q.count, 0)
-
-        failed_job_registry = FailedJobRegistry(queue=q)
-        self.assertIn(job, failed_job_registry)
+        worker = Worker([queue], connection=self.connection)
+        worker.work(burst=True)  # should silently pass
+        self.assertEqual(queue.count, 0)
+        self.assertIn(job, FailedJobRegistry(queue=queue))
 
     def test_meta_is_unserializable(self):
         """Unserializable jobs are put on the failed job registry."""
@@ -417,29 +402,18 @@ class TestWorker(RQTestCase):
         Test that exceptions are properly handled for a job that fails to
         deserialize.
         """
-        q = Queue(connection=self.connection)
-        self.assertEqual(q.count, 0)
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(div_by_zero, 3)
 
-        # as in test_work_is_unreadable(), we create a fake bad job
-        job = Job.create(func=div_by_zero, args=(3,), origin=q.name, connection=self.connection)
-        job.save()
-
-        # setting data to b'' ensures that pickling will completely fail
-        job_data = job.data
-        invalid_data = job_data.replace(b'div_by_zero', b'')
-        assert job_data != invalid_data
+        # Removing the function name corrupts the pickled data
+        invalid_data = job.data.replace(b'div_by_zero', b'')
+        self.assertNotEqual(job.data, invalid_data)
         self.connection.hset(job.key, 'data', zlib.compress(invalid_data))
 
-        # We use the low-level internal function to enqueue any data (bypassing
-        # validity checks)
-        q.push_job_id(job.id)
-        self.assertEqual(q.count, 1)
-
-        # Now we try to run the job...
-        w = Worker([q], connection=self.connection)
-        job, queue = w.dequeue_job_and_maintain_ttl(10)
-        execution = w.prepare_execution(job)
-        w.perform_job(job, queue, execution)
+        worker = Worker([queue], connection=self.connection)
+        job, queue = worker.dequeue_job_and_maintain_ttl(10)
+        execution = worker.prepare_execution(job)
+        worker.perform_job(job, queue, execution)
 
         # An exception should be logged here at ERROR level
         self.assertIn('DeserializationError', mock_logger_error.call_args[0][3])

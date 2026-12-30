@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 from .defaults import FORMAT_KEY_PREFIX, RQ_KEY_PREFIX
 from .job import Job
-from .registry import BaseRegistry, StartedJobRegistry
+from .registry import BaseRegistry, QueuedJobRegistry, StartedJobRegistry
 from .utils import as_text, current_timestamp, now, parse_composite_key
 
 WORKER_EXECUTIONS_KEY_TEMPLATE = FORMAT_KEY_PREFIX + ':worker:{0}:executions'
@@ -235,6 +235,8 @@ def prepare_execution(worker: BaseWorker, job: Job) -> Execution:
     with worker.connection.pipeline() as pipeline:
         heartbeat_ttl = worker.get_heartbeat_ttl(job)
         execution = Execution.create(job, heartbeat_ttl, pipeline=pipeline, worker_name=worker.name)
+        # Atomic with the StartedJobRegistry add, so a crash can't leave the job in neither registry
+        QueuedJobRegistry(job.origin, connection=job.connection).remove(job.id, pipeline=pipeline)
         worker.executions[execution.id] = execution
         worker.set_state(WorkerStatus.BUSY, pipeline=pipeline)
         pipeline.execute()

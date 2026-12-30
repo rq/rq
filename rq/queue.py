@@ -297,14 +297,10 @@ class Queue:
         self.connection.delete(self.registry_cleaning_key)
 
     def empty(self):
-        """Removes all messages on the queue.
-        This is currently being done using a Lua script,
-        which iterates all queue messages and deletes the jobs and it's dependents.
-        It registers the Lua script and calls it.
-        Even though is currently being returned, this is not strictly necessary.
+        """Removes all jobs from the queue and deletes them, along with their results.
 
         Returns:
-            script (...): The Lua Script is called.
+            count (int): The number of jobs removed
         """
         from .results import Result
 
@@ -319,7 +315,7 @@ class Queue:
                     break
                 end
 
-                -- Delete the relevant keys
+                redis.call("zrem", KEYS[2], job_id)
                 redis.call("del", prefix..job_id, result_prefix..job_id)
                 redis.call("del", prefix..job_id..":dependents")
                 count = count + 1
@@ -327,20 +323,20 @@ class Queue:
             return count
         """.encode()
         script = self.connection.register_script(script)
-        return script(keys=[self.key])
+        return script(keys=[self.key, self.queued_job_registry.key])
 
     def delete(self, delete_jobs: bool = True):
-        """Deletes the queue.
+        """Deletes the queue and its QueuedJobRegistry.
 
         Args:
-            delete_jobs (bool): If true, removes all the associated messages on the queue first.
+            delete_jobs (bool): Whether to also delete the jobs in the queue. Defaults to True.
         """
         if delete_jobs:
             self.empty()
 
         with self.connection.pipeline() as pipeline:
             pipeline.srem(self.redis_queues_keys, self._key)
-            pipeline.delete(self._key)
+            pipeline.delete(self._key, self.queued_job_registry.key)
             pipeline.execute()
 
     def is_empty(self) -> bool:
@@ -449,6 +445,13 @@ class Queue:
         return FailedJobRegistry(queue=self, job_class=self.job_class, serializer=self.serializer)
 
     @property
+    def queued_job_registry(self):
+        """Returns this queue's QueuedJobRegistry."""
+        from rq.registry import QueuedJobRegistry
+
+        return QueuedJobRegistry(queue=self, job_class=self.job_class, serializer=self.serializer)
+
+    @property
     def started_job_registry(self):
         """Returns this queue's StartedJobRegistry."""
         from rq.registry import StartedJobRegistry
@@ -492,21 +495,20 @@ class Queue:
         return CanceledJobRegistry(queue=self, job_class=self.job_class, serializer=self.serializer)
 
     def remove(self, job_or_id: Job | str, pipeline: Pipeline | None = None):
-        """Removes Job from queue, accepts either a Job instance or ID.
+        """Removes a job from the queue and QueuedJobRegistry.
 
         Args:
             job_or_id (Union[Job, str]): The Job instance or Job ID string.
             pipeline (Optional[Pipeline], optional): The Redis Pipeline. Defaults to None.
 
         Returns:
-            _type_: _description_
+            The number of jobs removed from the queue, or the pipeline if one is given
         """
         job_id = cast(str, job_or_id.id if isinstance(job_or_id, self.job_class) else job_or_id)
-
-        if pipeline is not None:
-            return pipeline.lrem(self.key, 1, job_id)
-
-        return self.connection.lrem(self.key, 1, job_id)
+        pipe = pipeline if pipeline is not None else self.connection.pipeline()
+        result = pipe.lrem(self.key, 1, job_id)
+        self.queued_job_registry.remove(job_id, pipeline=pipe)
+        return pipe.execute()[0] if pipeline is None else result
 
     def compact(self):
         """Removes all "dead" jobs from the queue by cycling through it,
@@ -522,23 +524,18 @@ class Queue:
             if self.job_class.exists(as_text(job_id), self.connection):
                 self.connection.rpush(self.key, job_id)
 
-    def push_job_id(self, job_id: str, pipeline: Pipeline | None = None, at_front: bool = False):
-        """Pushes a job ID on the corresponding Redis queue.
-        'at_front' allows you to push the job onto the front instead of the back of the queue
+    def push_job_id(self, job_id: str, pipeline: Pipeline, at_front: bool = False):
+        """Pushes a job ID onto the queue and adds it to QueuedJobRegistry.
 
         Args:
             job_id (str): The Job ID
-            pipeline (Optional[Pipeline], optional): The Redis Pipeline to use. Defaults to None.
+            pipeline (Pipeline): The Redis Pipeline to use
             at_front (bool, optional): Whether to push the job to front of the queue. Defaults to False.
         """
-        connection = pipeline if pipeline is not None else self.connection
-        push = connection.lpush if at_front else connection.rpush
-        result = push(self.key, job_id)
-        if pipeline is None:
-            self.log.debug('Pushed job %s into %s, %s job(s) are in queue.', blue(job_id), green(self.name), result)
-        else:
-            # Pipelines do not return the number of jobs in the queue.
-            self.log.debug('Pushed job %s into %s', blue(job_id), green(self.name))
+        push = pipeline.lpush if at_front else pipeline.rpush
+        push(self.key, job_id)
+        self.queued_job_registry.add(job_id, now(), pipeline=pipeline)
+        self.log.debug('Pushed job %s into %s', blue(job_id), green(self.name))
 
     def create_job(
         self,
@@ -1656,12 +1653,14 @@ class Queue:
         return job_ids_by_queue_name
 
     def pop_job_id(self) -> str | None:
-        """Pops a given job ID from this Redis queue.
+        """Pops the first job ID from the queue and removes it from QueuedJobRegistry.
 
         Returns:
             job_id (str): The job id
         """
-        return as_text(self.connection.lpop(self.key))
+        job_id = as_text(self.connection.lpop(self.key))
+        self.queued_job_registry.remove(job_id)
+        return job_id
 
     # The queue_keys type is Sequence[str] instead of Iterable[str]
     # because we loop over it twice, and we don't want user to pass a generator.

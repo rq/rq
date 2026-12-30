@@ -8,39 +8,41 @@ from .logutils import blue, green
 
 logger = logging.getLogger('rq.scripts')
 
-# Lua script for atomic unique enqueue: check existence, save job, push to queue
+# Lua: save a job and optionally enqueue it, unless its hash already exists.
+# Returns 1 if saved, 0 if it's a duplicate.
 UNIQUE_ENQUEUE_SCRIPT = """
     -- KEYS[1] = job key (rq:job:{job_id})
     -- KEYS[2] = queue key (rq:queue:{queue_name})
+    -- KEYS[3] = queued registry key (rq:queued:{queue_name})
     -- ARGV[1] = job_id
     -- ARGV[2] = push direction ("L", "R", or "N" for no push)
     -- ARGV[3] = TTL in seconds (-1 for no TTL)
-    -- ARGV[4+] = field1, value1, field2, value2, ... for HSET
+    -- ARGV[4] = enqueue timestamp
+    -- ARGV[5+] = field1, value1, field2, value2, ... for HSET
 
-    -- Check if job hash already exists
     if redis.call("EXISTS", KEYS[1]) == 1 then
-        return 0  -- Duplicate, reject
+        return 0
     end
 
-    -- Save job hash
-    if #ARGV > 3 then
-        redis.call("HSET", KEYS[1], unpack(ARGV, 4))
+    if #ARGV > 4 then
+        redis.call("HSET", KEYS[1], unpack(ARGV, 5))
     end
 
-    -- Set TTL if specified
     local ttl = tonumber(ARGV[3])
     if ttl and ttl > 0 then
         redis.call("EXPIRE", KEYS[1], ttl)
     end
 
-    -- Push job ID to queue (skip if "N")
     if ARGV[2] == "L" then
         redis.call("LPUSH", KEYS[2], ARGV[1])
     elseif ARGV[2] == "R" then
         redis.call("RPUSH", KEYS[2], ARGV[1])
     end
+    if ARGV[2] ~= "N" then
+        redis.call("ZADD", KEYS[3], ARGV[4], ARGV[1])
+    end
 
-    return 1  -- Success
+    return 1
 """
 
 
@@ -61,19 +63,19 @@ def save_unique_job(connection, queue_key, job, enqueue=True, at_front=False):
         at_front (bool): Whether to push to front of queue
 
     Returns:
-        bool: True if job was enqueued, False if duplicate exists
+        bool: Always True; duplicates raise
 
     Raises:
         DuplicateJobError: If a job with the same ID already exists
     """
+    from .registry import QueuedJobRegistry
+
     script = get_unique_enqueue_script(connection)
 
     hset_args = _build_hset_args(job)
 
-    # Determine TTL (-1 means no TTL)
     ttl = job.ttl if job.ttl is not None else -1
 
-    # Determine push direction: "L" for front, "R" for back, "N" for no push
     if not enqueue:
         push_direction = 'N'
     elif at_front:
@@ -81,10 +83,9 @@ def save_unique_job(connection, queue_key, job, enqueue=True, at_front=False):
     else:
         push_direction = 'R'
 
-    # Execute the Lua script
     result = script(
-        keys=[job.key, queue_key],
-        args=[job.id, push_direction, ttl] + hset_args,
+        keys=[job.key, queue_key, QueuedJobRegistry(job.origin, connection=connection).key],
+        args=[job.id, push_direction, ttl, job.enqueued_at.timestamp()] + hset_args,
     )
 
     if result == 0:

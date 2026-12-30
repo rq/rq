@@ -652,6 +652,19 @@ class ReadyJobRegistry(BaseRegistry):
         return enqueued
 
 
+class QueuedJobRegistry(BaseRegistry):
+    """
+    Registry of queued jobs, scored by enqueue time. When a worker dequeues a job, it
+    stays here until the worker moves it to StartedJobRegistry.
+    """
+
+    key_template = FORMAT_KEY_PREFIX + ':queued:{0}'
+
+    def add(self, job_id: str, enqueued_at: datetime, pipeline: Pipeline) -> None:  # type: ignore[override]
+        """Adds a job ID to the registry, or updates its enqueue time if already present."""
+        pipeline.zadd(self.key, {job_id: enqueued_at.timestamp()})
+
+
 class ScheduledJobRegistry(BaseRegistry):
     """
     Registry of scheduled jobs.

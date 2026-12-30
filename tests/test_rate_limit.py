@@ -559,6 +559,12 @@ class TestRateLimitEnqueue(RQTestCase):
         self.assertEqual(front_job.get_status(refresh=False), JobStatus.QUEUED)
         self.assertEqual(self.queue.job_ids, [front_job.id, back_job.id])
 
+        # Promoted jobs are tracked with their enqueue time
+        registry = self.queue.queued_job_registry
+        self.assertCountEqual(registry.get_job_ids(), [front_job.id, back_job.id])
+        score = self.connection.zscore(registry.key, front_job.id)
+        self.assertAlmostEqual(score, front_job.enqueued_at.timestamp(), delta=1)
+
     def test_enqueue_with_rate_limit_and_dependencies(self):
         """Rate limit check happens after dependencies are met."""
         rate_limit = RateLimit(key='test', concurrency=1)

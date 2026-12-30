@@ -16,6 +16,7 @@ from rq.registry import (
     DeferredJobRegistry,
     FailedJobRegistry,
     FinishedJobRegistry,
+    QueuedJobRegistry,
     ReadyJobRegistry,
     StartedJobRegistry,
     clean_registries,
@@ -342,6 +343,22 @@ class TestDeferredRegistry(RQTestCase):
         self.assertEqual(self.registry.count, 1)
         self.registry.cleanup()
         self.assertEqual(self.registry.count, 1)
+
+
+class TestQueuedJobRegistry(RQTestCase):
+    def test_enqueue_and_start(self):
+        """Enqueueing tracks a job with its enqueue time; starting it moves it to StartedJobRegistry."""
+        queue = Queue(connection=self.connection)
+        registry = QueuedJobRegistry(queue=queue)
+
+        job = queue.enqueue(say_hello)
+        score = self.connection.zscore(registry.key, job.id)
+        self.assertAlmostEqual(score, job.enqueued_at.timestamp(), delta=1)
+
+        worker = Worker([queue], connection=self.connection)
+        worker.prepare_execution(job)
+        self.assertNotIn(job, registry)
+        self.assertIn(job, queue.started_job_registry)
 
 
 class TestReadyJobRegistry(RQTestCase):

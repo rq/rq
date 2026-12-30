@@ -30,16 +30,18 @@ class RateLimit:
 
 
 # Lua: fill free slots with waiting jobs, oldest first. Each is added to allowed, pushed onto
-# its queue (front if enqueue_at_front is set) and marked queued. Returns the promoted job ids.
-# Job and queue keys depend on the popped job, so they're built from the passed prefixes.
+# its queue (front if enqueue_at_front is set), added to QueuedJobRegistry and marked queued.
+# Returns the promoted job ids. Keys that depend on the popped job are built from the prefixes.
 # KEYS: allowed_key, rate_limited_key
-# ARGV: concurrency, timestamp, enqueued_at, queue_key_prefix, job_key_prefix
+# ARGV: concurrency, timestamp, enqueued_at, queue_key_prefix, job_key_prefix,
+#       queued_registry_key_prefix
 ACQUIRE_AND_ENQUEUE_SCRIPT = """
 local concurrency = tonumber(ARGV[1])
 local timestamp = tonumber(ARGV[2])
 local enqueued_at = ARGV[3]
 local queue_key_prefix = ARGV[4]
 local job_key_prefix = ARGV[5]
+local queued_registry_key_prefix = ARGV[6]
 local promoted = {}
 
 while redis.call('ZCARD', KEYS[1]) < concurrency do
@@ -59,6 +61,7 @@ while redis.call('ZCARD', KEYS[1]) < concurrency do
         else
             redis.call('RPUSH', queue_key_prefix .. origin, job_id)
         end
+        redis.call('ZADD', queued_registry_key_prefix .. origin, timestamp, job_id)
         redis.call('HSET', job_key, 'status', 'queued', 'enqueued_at', enqueued_at)
         table.insert(promoted, job_id)
     end
@@ -66,16 +69,16 @@ end
 return promoted
 """
 
-# Release = remove the completed job from allowed (ARGV[6]) then run the acquire script.
-# ARGV: concurrency, timestamp, enqueued_at, queue_key_prefix, job_key_prefix, completed_job_id
-RELEASE_AND_ENQUEUE_SCRIPT = "redis.call('ZREM', KEYS[1], ARGV[6])\n" + ACQUIRE_AND_ENQUEUE_SCRIPT
+# Release = remove the completed job from allowed (ARGV[7]) then run the acquire script.
+# ARGV: the acquire script's arguments, then completed_job_id
+RELEASE_AND_ENQUEUE_SCRIPT = "redis.call('ZREM', KEYS[1], ARGV[7])\n" + ACQUIRE_AND_ENQUEUE_SCRIPT
 
 # Like RELEASE_AND_ENQUEUE_SCRIPT, but for callers that don't own the job's outcome (cleanup,
 # cancel and delete). If the job's status is queued or started, or it has a live (unexpired)
 # execution, e.g. it was canceled or deleted while its horse runs, its slot is not released.
 # If it holds no slot, nothing is promoted either. Both cases return an empty list.
 # KEYS: allowed_key, rate_limited_key, job_key, executions_key
-# ARGV: concurrency, timestamp, enqueued_at, queue_key_prefix, job_key_prefix, job_id
+# ARGV: the acquire script's arguments, then job_id
 RELEASE_STALE_AND_ENQUEUE_SCRIPT = (
     """
 local status = redis.call('HGET', KEYS[3], 'status')
@@ -85,7 +88,7 @@ end
 if redis.call('ZCOUNT', KEYS[4], '(' .. ARGV[2], '+inf') > 0 then
     return {}
 end
-if redis.call('ZREM', KEYS[1], ARGV[6]) == 0 then
+if redis.call('ZREM', KEYS[1], ARGV[7]) == 0 then
     return {}
 end
 """
@@ -183,6 +186,21 @@ class RateLimitRegistry:
             timestamp = now().timestamp()
         pipeline.zadd(self.rate_limited_key, {job_id: timestamp})
 
+    @staticmethod
+    def _get_acquire_args(concurrency: int, enqueued_at: datetime) -> list:
+        """Return the ARGV of ACQUIRE_AND_ENQUEUE_SCRIPT."""
+        from .queue import Queue
+        from .registry import QueuedJobRegistry
+
+        return [
+            concurrency,
+            current_timestamp(),
+            utcformat(enqueued_at),
+            Queue.redis_queue_namespace_prefix,
+            Job.redis_job_namespace_prefix,
+            QueuedJobRegistry.key_template.format(''),
+        ]
+
     def acquire_and_enqueue(
         self, concurrency: int, enqueued_at: datetime | None = None, pipeline: Pipeline | None = None
     ) -> list[str]:
@@ -201,20 +219,11 @@ class RateLimitRegistry:
         Returns:
             The promoted job ids, oldest first.
         """
-        from .queue import Queue
-
         if enqueued_at is None:
             enqueued_at = now()
-        timestamp = current_timestamp()
         result = self._acquire_script(
             keys=[self.allowed_key, self.rate_limited_key],
-            args=[
-                concurrency,
-                timestamp,
-                utcformat(enqueued_at),
-                Queue.redis_queue_namespace_prefix,
-                Job.redis_job_namespace_prefix,
-            ],
+            args=self._get_acquire_args(concurrency, enqueued_at),
             client=pipeline,
         )
         if pipeline is not None:
@@ -230,19 +239,9 @@ class RateLimitRegistry:
         Returns:
             The promoted job ids, oldest first.
         """
-        from .queue import Queue
-
-        timestamp = current_timestamp()
         result = self._release_script(
             keys=[self.allowed_key, self.rate_limited_key],
-            args=[
-                self.concurrency,
-                timestamp,
-                utcformat(now()),
-                Queue.redis_queue_namespace_prefix,
-                Job.redis_job_namespace_prefix,
-                job_id,
-            ],
+            args=[*self._get_acquire_args(self.concurrency, now()), job_id],
         )
         return [as_text(promoted_id) for promoted_id in result]
 
@@ -254,20 +253,11 @@ class RateLimitRegistry:
             The promoted job ids, oldest first.
         """
         from .executions import ExecutionRegistry
-        from .queue import Queue
 
-        timestamp = current_timestamp()
         executions_key = ExecutionRegistry(job_id, connection=self.connection).key
         result = self._release_stale_script(
             keys=[self.allowed_key, self.rate_limited_key, Job.key_for(job_id), executions_key],
-            args=[
-                self.concurrency,
-                timestamp,
-                utcformat(now()),
-                Queue.redis_queue_namespace_prefix,
-                Job.redis_job_namespace_prefix,
-                job_id,
-            ],
+            args=[*self._get_acquire_args(self.concurrency, now()), job_id],
         )
         return [as_text(promoted_id) for promoted_id in result]
 

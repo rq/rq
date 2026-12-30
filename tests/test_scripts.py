@@ -24,41 +24,37 @@ class TestSaveUniqueJob(RQTestCase):
         return job
 
     def test_enqueue_job_unique_push_direction(self):
-        """save_unique_job pushes job to correct position based on at_front and push_to_queue."""
+        """save_unique_job pushes job to correct position based on at_front and enqueue."""
         queue = Queue(connection=self.connection)
 
-        # First enqueue a dummy job using the standard enqueue method
         queue.enqueue(say_hello, job_id='dummy-job')
         self.assertEqual(queue.get_job_ids(), ['dummy-job'])
 
-        # Enqueue a unique job to the right (back) of queue
         job1 = self._create_job_for_unique_enqueue(queue, 'job-1')
         save_unique_job(queue.connection, queue.key, job1, at_front=False)
 
-        # Verify order: dummy-job should still be first, job-1 should be at the back
         job_ids = queue.get_job_ids()
         self.assertEqual(job_ids, ['dummy-job', 'job-1'])
 
-        # Enqueue another unique job to the left (front) of queue
         job2 = self._create_job_for_unique_enqueue(queue, 'job-2')
         save_unique_job(queue.connection, queue.key, job2, at_front=True)
 
-        # Verify order: job-2 should be first (front), then dummy-job, then job-1
         job_ids = queue.get_job_ids()
         self.assertEqual(job_ids, ['job-2', 'dummy-job', 'job-1'])
 
-        # Enqueue a unique job with enqueue=False (should not be added to queue)
+        # With enqueue=False, the job is saved but not queued
         job3 = self._create_job_for_unique_enqueue(queue, 'job-3')
         save_unique_job(queue.connection, queue.key, job3, enqueue=False)
 
-        # Verify job data is saved in Redis
         self.assertTrue(self.connection.exists(job3.key))
         fetched_job = Job.fetch('job-3', connection=self.connection)
         self.assertEqual(fetched_job.id, 'job-3')
 
-        # Verify job is NOT in the queue (queue unchanged)
         job_ids = queue.get_job_ids()
         self.assertEqual(job_ids, ['job-2', 'dummy-job', 'job-1'])
+
+        # Only pushed jobs are tracked
+        self.assertCountEqual(queue.queued_job_registry.get_job_ids(), ['dummy-job', 'job-1', 'job-2'])
 
     def test_enqueue_job_unique_ttl(self):
         """save_unique_job sets TTL correctly based on job.ttl value."""

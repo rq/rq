@@ -85,11 +85,15 @@ class TestQueue(RQTestCase):
 
     def test_empty_removes_jobs(self):
         """Emptying a queue deletes the associated job objects"""
-        q = Queue(connection=self.connection)
-        job = q.enqueue(say_hello)
+        queue = Queue(connection=self.connection)
+        dequeued_job = queue.enqueue(say_hello)
+        self.connection.lpop(queue.key)
+        job = queue.enqueue(say_hello)
         self.assertTrue(Job.exists(job.id, connection=self.connection))
-        q.empty()
+        queue.empty()
         self.assertFalse(Job.exists(job.id, connection=self.connection))
+        # An already dequeued job stays tracked
+        self.assertEqual(queue.queued_job_registry.get_job_ids(), [dequeued_job.id])
 
     def test_empty_removes_results(self):
         queue = Queue(connection=self.connection)
@@ -134,21 +138,22 @@ class TestQueue(RQTestCase):
 
     def test_queue_delete_but_keep_jobs(self):
         """Test queue.delete properly removes queue but keeps the job keys in the redis store"""
-        q = Queue(connection=self.connection)
-        job = q.enqueue(say_hello)
-        job2 = q.enqueue(say_hello)
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(say_hello)
+        job2 = queue.enqueue(say_hello)
         Result.create(job, Result.Type.RETRIED, ttl=-1)
 
-        self.assertEqual(2, len(q.get_job_ids()))
+        self.assertEqual(2, len(queue.get_job_ids()))
 
-        q.delete(delete_jobs=False)
+        queue.delete(delete_jobs=False)
 
-        self.assertEqual(0, len(q.get_job_ids()))
+        self.assertEqual(0, len(queue.get_job_ids()))
         self.assertEqual(True, self.connection.exists(job.key))
         self.assertEqual(True, self.connection.exists(job2.key))
         self.assertEqual(len(job.results()), 1)
         self.assertEqual(0, len(self.connection.smembers(Queue.redis_queues_keys)))
-        self.assertEqual(False, self.connection.exists(q.key))
+        self.assertEqual(False, self.connection.exists(queue.key))
+        self.assertEqual(queue.queued_job_registry.get_job_ids(), [])
 
     def test_position(self):
         """Test queue.delete properly removes queue but keeps the job keys in the redis store"""
@@ -164,16 +169,17 @@ class TestQueue(RQTestCase):
 
     def test_remove(self):
         """Ensure queue.remove properly removes Job from queue."""
-        q = Queue(serializer=JSONSerializer, connection=self.connection)
-        job = q.enqueue(say_hello)
-        self.assertIn(job.id, q.job_ids)
-        q.remove(job)
-        self.assertNotIn(job.id, q.job_ids)
+        queue = Queue(serializer=JSONSerializer, connection=self.connection)
+        job = queue.enqueue(say_hello)
+        self.assertIn(job.id, queue.job_ids)
+        self.assertEqual(queue.remove(job), 1)
+        self.assertNotIn(job.id, queue.job_ids)
+        self.assertNotIn(job, queue.queued_job_registry)
 
-        job = q.enqueue(say_hello)
-        self.assertIn(job.id, q.job_ids)
-        q.remove(job.id)
-        self.assertNotIn(job.id, q.job_ids)
+        job = queue.enqueue(say_hello)
+        self.assertIn(job.id, queue.job_ids)
+        queue.remove(job.id)
+        self.assertNotIn(job.id, queue.job_ids)
 
     def test_jobs(self):
         """Getting jobs out of a queue."""
@@ -235,17 +241,13 @@ class TestQueue(RQTestCase):
 
     def test_pop_job_id(self):
         """Popping job IDs from queues."""
-        # Set up
-        q = Queue(connection=self.connection)
-        uuid = '112188ae-4e9d-4a5b-a5b3-f26f2cb054da'
-        q.push_job_id(uuid)
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(say_hello)
+        self.assertIn(job, queue.queued_job_registry)
 
-        # Pop it off the queue...
-        self.assertEqual(q.count, 1)
-        self.assertEqual(q.pop_job_id(), uuid)
-
-        # ...and assert the queue count when down
-        self.assertEqual(q.count, 0)
+        self.assertEqual(queue.pop_job_id(), job.id)
+        self.assertEqual(queue.count, 0)
+        self.assertNotIn(job, queue.queued_job_registry)
 
     def test_dequeue_any(self):
         """Fetching work from any given queue."""
@@ -322,7 +324,7 @@ class TestQueue(RQTestCase):
 
         q = Queue('low', connection=self.connection)
         uuid = '49f205ab-8ea3-47dd-a1b5-bfa186870fc8'
-        q.push_job_id(uuid)
+        self.connection.rpush(q.key, uuid)
 
         # Dequeue simply ignores the missing job and returns None
         self.assertEqual(q.count, 1)
