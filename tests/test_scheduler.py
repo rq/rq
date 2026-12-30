@@ -395,6 +395,29 @@ class TestScheduler(RQTestCase):
         scheduler.release_locks()
         scheduler.register_death()
 
+    def test_heartbeat_restores_expired_metadata_hash(self):
+        """heartbeat() recreates the full metadata hash if it expired instead of writing only last_heartbeat"""
+        scheduler = RQScheduler(['hb-restore-a', 'hb-restore-b'], connection=self.connection)
+        scheduler.acquire_locks()
+        scheduler.register_birth()
+
+        # Simulate the metadata hash expiring while the scheduler process was paused
+        self.connection.delete(scheduler.key)
+
+        scheduler.heartbeat()
+
+        fetched = RQScheduler.fetch(scheduler.name, self.connection)
+        self.assertEqual(fetched.name, scheduler.name)
+        self.assertEqual(fetched.hostname, scheduler.hostname)
+        self.assertEqual(fetched.pid, scheduler.pid)
+        self.assertEqual(fetched._queue_names, {'hb-restore-a', 'hb-restore-b'})
+        self.assertEqual(fetched.created_at, scheduler.created_at)
+        self.assertEqual(fetched.last_heartbeat, scheduler.last_heartbeat)
+        self.assertTrue(scheduler.interval + 55 <= self.connection.ttl(scheduler.key) <= scheduler.interval + 60)
+
+        scheduler.release_locks()
+        scheduler.register_death()
+
     def test_release_locks_leaves_taken_lock(self):
         """release_locks() does not delete a lock this scheduler no longer owns"""
         name = 'release-taken'

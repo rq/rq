@@ -297,16 +297,16 @@ class RQScheduler:
         self._stop_requested = True
 
     def heartbeat(self):
-        """Refresh the TTL on the scheduler's metadata hash and the locks it owns.
-        An expired lock is re-acquired; a lock taken over by another scheduler is
-        dropped from `_acquired_locks` so its queue is no longer scheduled."""
+        """Refresh the scheduler's metadata hash and its TTL, along with the locks it owns.
+        Re-writes the full hash so an expired key is restored rather than replaced with only
+        `last_heartbeat`. An expired lock is re-acquired; a lock taken over by another
+        scheduler is dropped from `_acquired_locks` so its queue is no longer scheduled."""
         self.log.debug('Scheduler sending heartbeat to %s', ', '.join(self.acquired_locks))
         self.last_heartbeat = now()
         lock_names = sorted(self._acquired_locks)
         lock_script = self.connection.register_script(ACQUIRE_OR_REFRESH_LOCK_SCRIPT)
         with self.connection.pipeline() as pipeline:
-            pipeline.hset(self.key, 'last_heartbeat', utcformat(self.last_heartbeat))
-            pipeline.expire(self.key, self.interval + 60)
+            self.save(pipeline)
             for name in lock_names:
                 lock_script(keys=[self.get_locking_key(name)], args=[self.name, self.interval + 60], client=pipeline)
             results = pipeline.execute()
