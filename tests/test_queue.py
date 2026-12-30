@@ -2,7 +2,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
-from rq import Queue, Retry
+from rq import Queue, Retry, get_current_job
 from rq.exceptions import DuplicateJobError
 from rq.job import Job, JobStatus
 from rq.registry import (
@@ -18,6 +18,18 @@ from rq.serializers import JSONSerializer
 from rq.worker import Worker
 from tests import RQTestCase
 from tests.fixtures import div_by_zero, echo, say_hello
+
+
+def _inspect_running_job():
+    job = get_current_job()
+    assert job is not None
+    job.refresh()
+    return {
+        'status': job.get_status(refresh=False),
+        'worker_name': job.worker_name,
+        'started_at': job.started_at,
+        'last_heartbeat': job.last_heartbeat,
+    }
 
 
 class MultipleDependencyJob(Job):
@@ -416,6 +428,22 @@ class TestQueue(RQTestCase):
         job = queue.enqueue(div_by_zero, 1)
         self.assertEqual(job.get_status(), JobStatus.FAILED)
         self.assertIsNotNone(job.ended_at)
+
+    def test_synchronous_persists_started_state(self):
+        """run_sync() executes its prepare_for_execution pipeline so Redis reflects STARTED while running."""
+        queue = Queue(is_async=False, connection=self.connection)
+        job = queue.enqueue(_inspect_running_job)
+
+        observed = job.return_value()
+        self.assertEqual(observed['status'], JobStatus.STARTED)
+        self.assertEqual(observed['worker_name'], 'sync')
+        self.assertIsNotNone(observed['started_at'])
+        self.assertIsNotNone(observed['last_heartbeat'])
+
+        job.refresh()
+        self.assertEqual(job.get_status(refresh=False), JobStatus.FINISHED)
+        self.assertEqual(job.worker_name, 'sync')
+        self.assertIsNotNone(job.started_at)
 
     def test_enqueue_explicit_args(self):
         """enQueue(connection=self.connection) works for both implicit/explicit args."""

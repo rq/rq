@@ -1479,6 +1479,7 @@ class Queue:
         """
         with self.connection.pipeline() as pipeline:
             job.prepare_for_execution('sync', pipeline)
+            pipeline.execute()
 
         try:
             job = self.run_job(job)
