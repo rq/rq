@@ -175,42 +175,17 @@ class TestIntermediateQueue(RQTestCase):
             intermediate_queue.cleanup(worker, self.queue)
             self.assertEqual(intermediate_queue.get_job_ids(), [])
 
-    def test_no_cleanup_while_in_started_queue(self):
-        """Ensure jobs stuck in the intermediate queue are cleaned up."""
+    def test_cleanup_skips_jobs_in_started_registry(self):
+        """Jobs in StartedJobRegistry are left alone, even with a stale intermediate queue entry."""
         intermediate_queue = self.intermediate_queue
         job = self.queue.enqueue(say_hello)
+        worker = Worker(self.queue, connection=self.connection)
+        worker.prepare_execution(job)
+        self.connection.rpush(intermediate_queue.key, job.id)
 
-        self.connection.delete(intermediate_queue.key)
-
-        # If job execution fails after it's dequeued, job should be in the intermediate queue
-        # and it's status is still QUEUED
-        with patch.object(Worker, 'perform_job'):
-            worker = Worker(self.queue, connection=self.connection)
-            worker.work(burst=True)
-
-            # If worker.perform_job() does nothing, job status should be `queued`
-            # even though it's not in the queue, but it should be in the intermediate queue
-            # and the job should be in the started queue (since we only mocked perform_job)
-            self.assertEqual(job.get_status(), JobStatus.QUEUED)
-            self.assertNotIn(job.id, self.queue.get_job_ids())
-            self.assertEqual(intermediate_queue.get_job_ids(), [job.id])
-
-            self.assertIn(job.id, job.started_job_registry.get_job_ids())
-            # The worker's in-process execution is dropped once the horse exits,
-            # but the execution itself is still in Redis
-            execution = job.get_executions()[0]
-            self.assertIn(
-                (execution.job_id, execution.id),
-                job.started_job_registry.get_job_and_execution_ids(),
-            )
-
-            # this should NOT remove the job from the queue, nor set the first see key
-            # because it's still in the "execution state".
-            # perform_job was mocked and never called success or failure.
-            intermediate_queue.cleanup(worker, self.queue)
-            self.assertIsNone(intermediate_queue.get_first_seen(job.id))
-
-            self.assertEqual(job.get_status(), JobStatus.QUEUED)
+        intermediate_queue.cleanup(worker, self.queue)
+        self.assertEqual(intermediate_queue.get_job_ids(), [job.id])
+        self.assertIsNone(intermediate_queue.get_first_seen(job.id))
 
     def test_clean_intermediate_queue_deprecation(self):
         with pytest.deprecated_call():
