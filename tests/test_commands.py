@@ -1,4 +1,6 @@
+import json
 import time
+import unittest
 from multiprocessing import Process
 from unittest import mock
 
@@ -15,6 +17,7 @@ from rq.command import (
 )
 from rq.connections import get_connection_kwargs
 from rq.exceptions import InvalidJobOperation, NoSuchJobError
+from rq.job import Job
 from rq.serializers import JSONSerializer
 from rq.worker import WorkerStatus
 from tests import RQTestCase
@@ -194,3 +197,26 @@ class TestCommands(RQTestCase):
         # The worker's working time accounting includes the stopped job
         worker.refresh()
         self.assertGreater(worker.total_working_time, 0)
+
+
+class TestStopJobCommandJobClass(unittest.TestCase):
+    """send_stop_job_command should fetch via a custom job class when given one."""
+    def test_stop_job_command_uses_custom_job_class(self):
+        fetch_calls = []
+
+        class CustomJob(Job):
+            @classmethod
+            def fetch(cls, id, connection=None, serializer=None):
+                fetch_calls.append((id, connection, serializer))
+                job = mock.Mock()
+                job.worker_name = 'worker-1'
+                return job
+
+        connection = mock.Mock()
+        send_stop_job_command(connection, job_id='job-1', serializer=JSONSerializer, job_class=CustomJob)
+
+        self.assertEqual(fetch_calls, [('job-1', connection, JSONSerializer)])
+        connection.publish.assert_called_once()
+        channel, payload = connection.publish.call_args.args
+        self.assertTrue(channel.endswith(':pubsub:worker-1'))
+        self.assertEqual(json.loads(payload), {'command': 'stop-job', 'job_id': 'job-1'})
