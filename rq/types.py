@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -19,7 +19,7 @@ or a direct callable (function/method).
 """
 
 
-JobDependencyType: TypeAlias = 'Dependency | Job | str | list[Dependency | Job | str]'
+JobDependencyType: TypeAlias = 'Dependency | Job | str | Sequence[Dependency | Job | str]'
 
 """Custom type definition for a job dependencies.
 A simple helper definition for the `depends_on` parameter when creating a job.
