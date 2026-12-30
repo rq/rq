@@ -211,6 +211,7 @@ class SpawnWorker(Worker):
                     'default_result_ttl': self.default_result_ttl,
                     'job_monitoring_interval': self.job_monitoring_interval,
                     'log_job_description': self.log_job_description,
+                    'log_max_string_length': self.log_max_string_length,
                     'log_result_lifespan': self.log_result_lifespan,
                     'disable_default_exception_handler': self.disable_default_exception_handler,
                 },

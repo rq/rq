@@ -32,6 +32,7 @@ from .. import worker_registration
 from ..callbacks import execute_failure_callback, execute_success_callback
 from ..command import PUBSUB_CHANNEL_TEMPLATE, handle_command, parse_payload
 from ..defaults import (
+    DEFAULT_JOB_DESCRIPTION_MAX_LENGTH,
     DEFAULT_JOB_MONITORING_INTERVAL,
     DEFAULT_LOGGING_DATE_FORMAT,
     DEFAULT_LOGGING_FORMAT,
@@ -149,6 +150,7 @@ class BaseWorker:
         prepare_for_work: bool = True,
         serializer: Serializer | str | None = None,
         work_horse_killed_handler: Callable[[Job, int, int, struct_rusage], None] | None = None,
+        log_max_string_length: int = DEFAULT_JOB_DESCRIPTION_MAX_LENGTH,
     ):  # noqa
         self.default_result_ttl = default_result_ttl
 
@@ -220,6 +222,9 @@ class BaseWorker:
 
         self.log = logger
         self.log_job_description = log_job_description
+        if log_max_string_length < 1:
+            raise ValueError('log_max_string_length must be positive')
+        self.log_max_string_length = log_max_string_length
         self.last_cleaned_at = None
         self.successful_job_count: int = 0
         self.failed_job_count: int = 0
@@ -1155,6 +1160,20 @@ class BaseWorker:
             self.pubsub_thread.join(timeout=1)
             self.pubsub.close()
 
+    def get_job_description(self, job: Job) -> str | None:
+        """Return a description for logging without changing the stored job description."""
+        if self.log_max_string_length == DEFAULT_JOB_DESCRIPTION_MAX_LENGTH:
+            return job.description
+
+        try:
+            # Only reformat descriptions that match the default generated call string.
+            if job.description == job.get_call_string():
+                return job.get_call_string(max_length=self.log_max_string_length)
+        except Exception:
+            # Logging should not prevent a job from being processed if formatting fails.
+            pass
+        return job.description
+
     def dequeue_job_and_maintain_ttl(
         self, timeout: int | None, max_idle_time: int | None = None
     ) -> tuple[Job, Queue] | None:
@@ -1200,7 +1219,11 @@ class BaseWorker:
                     job.redis_server_version = self.get_redis_server_version()
                     if self.log_job_description:
                         self.log.info(
-                            'Worker %s: %s: %s (%s)', self.name, green(queue.name), blue(job.description), job.id
+                            'Worker %s: %s: %s (%s)',
+                            self.name,
+                            green(queue.name),
+                            blue(self.get_job_description(job)),
+                            job.id,
                         )
                     else:
                         self.log.info('Worker %s: %s: %s', self.name, green(queue.name), job.id)
@@ -1571,7 +1594,10 @@ class BaseWorker:
 
                     if self.log_job_description:
                         self.log.info(
-                            'Successfully completed %s job in %ss on worker %s', job.description, time_taken, self.name
+                            'Successfully completed %s job in %ss on worker %s',
+                            self.get_job_description(job),
+                            time_taken,
+                            self.name,
                         )
                     else:
                         self.log.info(
