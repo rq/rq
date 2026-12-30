@@ -36,6 +36,8 @@ class TestRepeat(RQTestCase):
 
         # interval must be int or iterable
         self.assertRaises(TypeError, Repeat, times=3, interval='not_a_number')
+        self.assertRaises(TypeError, Repeat, times=3, interval='')
+        self.assertRaises(TypeError, Repeat, times=3, interval=b'\x05')
         self.assertRaises(TypeError, Repeat, times=3, interval=None)
 
     def test_get_interval(self):
