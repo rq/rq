@@ -231,7 +231,7 @@ from rq import Queue, Worker
 from rq.serializers import JSONSerializer
 
 queue = Queue('foo', connection=Redis(), serializer='json')  # or: serializer=JSONSerializer
-worker = Worker([queue], serializer='json')                  # or: serializer=JSONSerializer
+worker = Worker([queue], serializer='json')  # or: serializer=JSONSerializer
 ```
 
 When starting workers from the command line, pass the serializer (the shorthand `json` resolves to `rq.serializers.JSONSerializer`; a dotted import path also works):
@@ -291,9 +291,7 @@ DICT_CONFIG = {
     'version': 1,
     'disable_existing_loggers': False,
     'formatters': {
-        'standard': {
-            'format': '%(asctime)s [%(levelname)s] %(name)s: %(message)s'
-        },
+        'standard': {'format': '%(asctime)s [%(levelname)s] %(name)s: %(message)s'},
     },
     'handlers': {
         'default': {
@@ -307,9 +305,9 @@ DICT_CONFIG = {
         'root': {  # root logger
             'handlers': ['default'],
             'level': 'INFO',
-            'propagate': False
+            'propagate': False,
         },
-    }
+    },
 }
 ```
 
@@ -468,11 +466,14 @@ For example:
 from rq import Queue
 from rq.job import Job
 
+
 class CustomJob(Job):
     pass
 
+
 class CustomQueue(Queue):
     job_class = CustomJob
+
 
 queue = CustomQueue('default', connection=redis_conn)
 queue.enqueue(some_func)
@@ -528,7 +529,7 @@ redis = Redis()
 
 workers = Worker.all(redis)
 for worker in workers:
-   send_shutdown_command(redis, worker.name)  # Tells worker to shutdown
+    send_shutdown_command(redis, worker.name)  # Tells worker to shutdown
 ```
 
 ### Killing a Horse
@@ -545,8 +546,8 @@ redis = Redis()
 
 workers = Worker.all(redis)
 for worker in workers:
-   if worker.state == WorkerStatus.BUSY:
-      send_kill_horse_command(redis, worker.name)
+    if worker.state == WorkerStatus.BUSY:
+        send_kill_horse_command(redis, worker.name)
 ```
 
 

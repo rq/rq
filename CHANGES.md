@@ -904,6 +904,7 @@ keyword argument will still work, but raises a `DeprecationWarning`. Thanks @dch
       # Connect to Redis
       redis = StrictRedis()
 
+
       @job('high', timeout=10, connection=redis)
       def some_work(x, y):
           return x + y

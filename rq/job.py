@@ -607,12 +607,12 @@ class Job:
         This includes the `_func_name`, `_instance`, `_args` and `_kwargs`
 
         Raises:
-            DeserializationError: Cathes any deserialization error (since serializers are generic)
+            DeserializationError: Catches any deserialization error (since serializers are generic)
         """
         try:
             self._func_name, self._instance, self._args, self._kwargs = self.serializer.loads(self.data)
         except Exception as e:
-            raise DeserializationError() from e
+            raise DeserializationError(f'{type(e).__name__}: {e}') from e
 
     @property
     def data(self) -> bytes:
@@ -1086,6 +1086,8 @@ class Job:
         if not data:
             raise NoSuchJobError(f'No such job: {self.key}')
         self.restore(data)
+        # Results live in a separate stream. Fetch the latest one on the next access.
+        self._cached_result = None
 
     def to_dict(self, include_meta: bool = True, include_result: bool = True) -> dict:
         """Returns a serialization of the current job instance

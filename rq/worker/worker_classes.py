@@ -101,7 +101,7 @@ class Worker(BaseWorker):
                 if job.timeout != -1 and working_time > (job.timeout + 60):  # type: ignore
                     self.heartbeat(self.job_monitoring_interval + 60)
                     self.kill_horse()
-                    self.wait_for_horse()
+                    retpid, ret_val, rusage = self.wait_for_horse()
                     break
 
                 self.maintain_heartbeats(job, execution)

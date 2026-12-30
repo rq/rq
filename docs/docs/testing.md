@@ -33,6 +33,7 @@ To subclass SimpleWorker for Windows you can do the following:
 from rq import SimpleWorker
 from rq.timeouts import TimerDeathPenalty
 
+
 class WindowsSimpleWorker(SimpleWorker):
     death_penalty_class = TimerDeathPenalty
 ```
