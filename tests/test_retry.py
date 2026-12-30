@@ -23,15 +23,18 @@ class TestRetry(RQTestCase):
         """Retry related data is stored and restored properly"""
         job = Job.create(func=say_hello, connection=self.connection)
         job.retries_left = 3
+        job.retry_max = 3
         job.retry_intervals = [1, 2, 3]
         job.enqueue_at_front_on_retry = True
         job.save()
 
         job.retries_left = None
+        job.retry_max = None
         job.retry_intervals = None
         job.enqueue_at_front_on_retry = False
         job.refresh()
         self.assertEqual(job.retries_left, 3)
+        self.assertEqual(job.retry_max, 3)
         self.assertEqual(job.retry_intervals, [1, 2, 3])
         self.assertEqual(job.enqueue_at_front_on_retry, True)
 
@@ -94,18 +97,50 @@ class TestRetry(RQTestCase):
 
         # Handle the most common case
         job.retry_intervals = [1, 2]
+        job.retry_max = 2
         self.assertEqual(job.get_retry_interval(), 1)
         job.retries_left = 1
         self.assertEqual(job.get_retry_interval(), 2)
 
         # Handle cases where number of retries > length of interval
+        job.retry_max = 4
         job.retries_left = 4
         job.retry_intervals = [1, 2, 3]
         self.assertEqual(job.get_retry_interval(), 1)
         job.retries_left = 3
-        self.assertEqual(job.get_retry_interval(), 1)
-        job.retries_left = 2
         self.assertEqual(job.get_retry_interval(), 2)
+        job.retries_left = 2
+        self.assertEqual(job.get_retry_interval(), 3)
+        job.retries_left = 1
+        self.assertEqual(job.get_retry_interval(), 3)
+
+        # Handle cases where number of retries < length of interval
+        job.retry_max = 2
+        job.retries_left = 2
+        self.assertEqual(job.get_retry_interval(), 1)
+        job.retries_left = 1
+        self.assertEqual(job.get_retry_interval(), 2)
+
+    def test_get_retry_interval_matches_returned_retry(self):
+        """Both ways of retrying a job wait for the same intervals"""
+        intervals = [10, 60, 120]
+        job = Job.create(func=say_hello, connection=self.connection)
+        job.retry_intervals = intervals
+
+        for max_retries in (1, 2, 3, 5):
+            job.retry_max = max_retries
+            job.retries_left = max_retries
+            raised = []
+            for _ in range(max_retries):
+                raised.append(job.get_retry_interval())
+                job.retries_left -= 1
+            returned = [Retry.get_interval(i, intervals) for i in range(max_retries)]
+            self.assertEqual(raised, returned)
+
+    def test_get_retry_interval_without_retry_max(self):
+        """Jobs enqueued before retry_max was stored keep the previous alignment"""
+        job = Job.create(func=say_hello, connection=self.connection)
+        job.retry_intervals = [1, 2, 3]
         job.retries_left = 1
         self.assertEqual(job.get_retry_interval(), 3)
 
@@ -179,6 +214,23 @@ class TestRetry(RQTestCase):
         scheduled_time = registry.get_scheduled_time(job)
         now = datetime.now(timezone.utc)
         self.assertTrue(now + timedelta(seconds=3) < scheduled_time < now + timedelta(seconds=10))
+
+    def test_retry_interval_uses_the_first_interval(self):
+        """A job that raises is retried after the first interval, not the last one"""
+        queue = Queue(connection=self.connection)
+        retry = Retry(max=1, interval=[10, 60, 120])
+        job = queue.enqueue(div_by_zero, retry=retry)
+
+        worker = Worker([queue])
+        registry = queue.scheduled_job_registry
+        queue.empty()
+        worker.handle_job_failure(job, queue)
+        job.refresh()
+
+        self.assertEqual(job.get_status(), JobStatus.SCHEDULED)
+        scheduled_time = registry.get_scheduled_time(job)
+        now = datetime.now(timezone.utc)
+        self.assertTrue(now + timedelta(seconds=7) < scheduled_time < now + timedelta(seconds=13))
 
     def test_cleanup_handles_retries(self):
         """Expired jobs should also be retried"""
