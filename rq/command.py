@@ -86,7 +86,7 @@ def send_stop_execution_command(connection: 'Redis', job_id: str, execution_id: 
     send_command(connection, execution.worker_name, 'stop-execution', job_id=job_id, execution_id=execution_id)
 
 
-def send_stop_job_command(connection: 'Redis', job_id: str, serializer=None):
+def send_stop_job_command(connection: 'Redis', job_id: str, serializer=None, job_class: type[Job] = Job):
     """
     Instruct a worker to stop a job
 
@@ -94,8 +94,10 @@ def send_stop_job_command(connection: 'Redis', job_id: str, serializer=None):
         connection (Redis): A Redis Connection
         job_id (str): The Job ID
         serializer (): The serializer
+        job_class (type[Job]): The Job class to use for fetching the job.
+            Pass a custom subclass if the job was created with one.
     """
-    job = Job.fetch(job_id, connection=connection, serializer=serializer)
+    job = job_class.fetch(job_id, connection=connection, serializer=serializer)
     if not job.worker_name:
         raise InvalidJobOperation('Job is not currently executing')
     send_command(connection, job.worker_name, 'stop-job', job_id=job_id)
