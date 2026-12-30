@@ -46,7 +46,7 @@ class Repeat:
             if interval < 0:
                 raise ValueError('intervals: negative numbers are not allowed')
             self.intervals = [interval]
-        elif isinstance(interval, Iterable) and not isinstance(interval, (str, bytes)):
+        elif isinstance(interval, Iterable):
             interval_list = list(interval)
             for i in interval_list:
                 if i < 0:
@@ -68,9 +68,6 @@ class Repeat:
         Returns:
             int: The interval to use
         """
-
-        if not intervals:
-            return 0
 
         if count >= len(intervals):
             return intervals[-1]  # Use the last interval if we've run out
