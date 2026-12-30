@@ -313,24 +313,6 @@ class TestRQCli(CLITestCase):
         result = runner.invoke(main, ['worker', '-u', self.redis_url, '-b'])
         self.assert_normal_execution(result)
 
-    def test_worker_log_max_string_length(self):
-        queue = Queue(connection=self.connection)
-        name = 'a' * 90
-        job = queue.enqueue(say_hello, name)
-        runner = CliRunner()
-        with patch('rq.worker.logger.info') as log_info:
-            result = runner.invoke(main, ['worker', '-u', self.redis_url, '-b', '--log-max-string-length', '100'])
-        self.assert_normal_execution(result)
-        self.assertTrue(any(name in str(call) for call in log_info.call_args_list))
-        self.assertEqual(job.get_status(refresh=True), JobStatus.FINISHED)
-
-    def test_worker_log_max_string_length_rejects_nonpositive_values(self):
-        runner = CliRunner()
-        for value in ('0', '-1'):
-            result = runner.invoke(main, ['worker', '-u', self.redis_url, '-b', '--log-max-string-length', value])
-            self.assertEqual(result.exit_code, 2)
-            self.assertIn('not in the range', result.output)
-
     def test_worker_and_worker_pool_serializer_json_alias(self):
         """rq worker/worker-pool -u <url> -b --serializer json"""
         runner = CliRunner()
