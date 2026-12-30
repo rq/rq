@@ -69,6 +69,7 @@ In addition to `--burst`, `rq worker` also accepts these arguments:
 * `--log-format`: Format for the worker logs, defaults to `'%(asctime)s %(message)s'`
 * `--date-format`: Datetime format for the worker logs, defaults to `'%H:%M:%S'`
 * `--disable-job-desc-logging`: Turn off job description logging.
+* `--log-max-string-length`: Maximum representation length per positional or keyword argument before truncation in worker logs (defaults to 75). For example, `rq worker --log-max-string-length 200` shows longer arguments. Applies to descriptions matching the automatically generated call string; stored job descriptions are unchanged.
 * `--max-jobs`: Maximum number of jobs to execute.
 * `--serializer`: Serializer to use. Accepts `json` or `pickle`, or a dotted import path to your own serializer (e.g. `rq.serializers.JSONSerializer`).
 
