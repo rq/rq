@@ -1086,6 +1086,8 @@ class Job:
         if not data:
             raise NoSuchJobError(f'No such job: {self.key}')
         self.restore(data)
+        # Results live in a separate stream. Fetch the latest one on the next access.
+        self._cached_result = None
 
     def to_dict(self, include_meta: bool = True, include_result: bool = True) -> dict:
         """Returns a serialization of the current job instance
