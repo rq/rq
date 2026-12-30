@@ -25,10 +25,6 @@ class TestRepeat(RQTestCase):
         self.assertEqual(repeat.times, 4)
         self.assertEqual(repeat.intervals, [5, 10, 15])
 
-        # interval=None means repeat immediately, like the default
-        repeat = Repeat(times=2, interval=None)
-        self.assertEqual(repeat.intervals, [0])
-
         # Test validation errors
         # times must be at least 1
         self.assertRaises(ValueError, Repeat, times=0, interval=5)
@@ -40,6 +36,7 @@ class TestRepeat(RQTestCase):
 
         # interval must be int or iterable
         self.assertRaises(TypeError, Repeat, times=3, interval='not_a_number')
+        self.assertRaises(TypeError, Repeat, times=3, interval=None)
 
     def test_get_interval(self):
         """get_interval() returns the right repeat interval"""
