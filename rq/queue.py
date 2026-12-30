@@ -30,7 +30,7 @@ from .defaults import DEFAULT_RESULT_TTL, RQ_KEY_PREFIX
 from .dependency import Dependency
 from .exceptions import DequeueTimeout, NoSuchJobError
 from .intermediate_queue import IntermediateQueue
-from .job import Job, JobStatus
+from .job import Job, JobStatus, check_zstd_support
 from .job_lifecycle import format_exc_info, record_job_failure
 from .logutils import blue, green
 from .rate_limit import RateLimit, RateLimitRegistry
@@ -190,6 +190,7 @@ class Queue:
         job_class: str | type[Job] | None = None,
         serializer: Serializer | str | None = None,
         death_penalty_class: type[BaseDeathPenalty] | None = UnixSignalDeathPenalty,
+        use_zstd: bool = False,
         **kwargs,
     ):
         """Initializes a Queue object.
@@ -205,9 +206,14 @@ class Queue:
             serializer (Optional[Union[Serializer, str]], optional): Serializer. Defaults to None.
             death_penalty_class (Type[BaseDeathPenalty, optional): Job class or a string referencing the Job class path.
                 Defaults to UnixSignalDeathPenalty.
+            use_zstd (bool, optional): Whether to compress the data of enqueued jobs with Zstandard instead of zlib.
+                Requires Python >= 3.14, also for all workers. Defaults to False.
         """
         if not connection:
             raise TypeError("Queue() missing 1 required positional argument: 'connection'")
+        if use_zstd:
+            # Fail here, before an enqueue can add commands to a caller's pipeline
+            check_zstd_support()
         self.connection = connection
         prefix = self.redis_queue_namespace_prefix
         self.name = name
@@ -229,6 +235,7 @@ class Queue:
         self.death_penalty_class = death_penalty_class  # type: ignore[assignment]
 
         self.serializer = resolve_serializer(serializer)
+        self.use_zstd = use_zstd
         self.redis_server_version: tuple[int, int, int] | None = None
 
     def __len__(self):
@@ -691,7 +698,7 @@ class Queue:
                             # to be set back to their original values in the handling of WatchError below!
                             job.set_status(JobStatus.DEFERRED, pipeline=pipe)
                             job.register_dependency(pipeline=pipe)
-                            job.save(pipeline=pipe)
+                            self._save_job(job, pipe)
                             job.cleanup(ttl=job.ttl, pipeline=pipe)
                             if pipeline is None:
                                 pipe.execute()
@@ -952,7 +959,7 @@ class Queue:
                 for job_data in job_datas_with_dependencies
             ]
             for job in jobs_with_dependencies:
-                job.save(pipeline=pipe)
+                self._save_job(job, pipe)
             if pipeline is None:
                 pipe.execute()
 
@@ -1212,7 +1219,7 @@ class Queue:
         if unique:
             job._status = JobStatus.SCHEDULED
             # Atomic: check uniqueness, save job, add to scheduled registry, register queue
-            schedule_unique_job(self.connection, self.key, registry.key, job, datetime)
+            schedule_unique_job(self.connection, self.key, registry.key, job, datetime, use_zstd=self.use_zstd)
             return job
 
         pipe = pipeline if pipeline is not None else self.connection.pipeline()
@@ -1329,7 +1336,7 @@ class Queue:
             job.enqueue_at_front = True
         pipe = pipeline if pipeline is not None else self.connection.pipeline()
         registry.register(job.rate_limit_concurrency, pipe)
-        job.save(pipeline=pipe)
+        self._save_job(job, pipe)
         job.cleanup(ttl=job.ttl, pipeline=pipe)
         registry.add_to_rate_limited(job.id, pipe)
 
@@ -1383,6 +1390,13 @@ class Queue:
             job.timeout = self._default_timeout
         job._status = JobStatus.QUEUED
 
+    def _save_job(self, job: Job, pipeline: Pipeline) -> None:
+        # Pass use_zstd only when enabled, job classes may override save() without it
+        if self.use_zstd:
+            job.save(pipeline=pipeline, use_zstd=True)
+        else:
+            job.save(pipeline=pipeline)
+
     def _persist_job(self, job: Job, pipeline: Pipeline, status: JobStatus = JobStatus.QUEUED) -> None:
         """Persist a job to Redis.
 
@@ -1394,7 +1408,7 @@ class Queue:
             status (JobStatus): The job status to set. Defaults to JobStatus.QUEUED.
         """
         job.set_status(status, pipeline=pipeline)
-        job.save(pipeline=pipeline)
+        self._save_job(job, pipeline)
         job.cleanup(ttl=job.ttl, pipeline=pipeline)
 
     def _enqueue_async_job(
@@ -1420,7 +1434,7 @@ class Queue:
         if unique:
             # Use atomic Lua script for unique enqueue (check + save + push)
             # Note: pipeline is ignored when unique=True because the Lua script is atomic
-            save_unique_job(self.connection, self.key, job, at_front=at_front)
+            save_unique_job(self.connection, self.key, job, at_front=at_front, use_zstd=self.use_zstd)
         else:
             pipe = pipeline if pipeline is not None else self.connection.pipeline()
 
@@ -1453,7 +1467,7 @@ class Queue:
 
         if unique:
             # Use atomic Lua script for unique check and save (without pushing to queue)
-            save_unique_job(self.connection, self.key, job, enqueue=False)
+            save_unique_job(self.connection, self.key, job, enqueue=False, use_zstd=self.use_zstd)
         else:
             pipe = pipeline if pipeline is not None else self.connection.pipeline()
 
