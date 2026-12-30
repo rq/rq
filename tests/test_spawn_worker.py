@@ -34,7 +34,25 @@ from tests.fixtures import (
 )
 
 
+class DescriptionRecordingSpawnWorker(SpawnWorker):
+    def get_job_description(self, job):
+        description = super().get_job_description(job)
+        if self._is_horse:
+            self.connection.set('spawn-horse-description', description)
+        return description
+
+
 class TestWorker(RQTestCase):
+    def test_log_max_string_length_on_spawned_horse_success(self):
+        queue = Queue('foo', connection=self.connection)
+        name = 'a' * 90
+        job = queue.enqueue(say_hello, name)
+        worker = DescriptionRecordingSpawnWorker([queue], log_max_string_length=100)
+        worker.work(burst=True)
+
+        self.assertIn(name.encode(), self.connection.get('spawn-horse-description'))
+        self.assertIn(job.id, FinishedJobRegistry(queue=queue).get_job_ids())
+
     def test_work_and_quit(self):
         """SpawnWorker processes work, then quits."""
         queue = Queue('foo', connection=self.connection)

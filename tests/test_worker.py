@@ -1531,6 +1531,82 @@ class TestWorker(RQTestCase):
         w.perform_job(job, q, w.prepare_execution(job))
         self.assertNotIn('Frank', mock_logger_info.call_args_list[0][0][1])
 
+    @mock.patch('rq.worker.logger.info')
+    def test_log_max_string_length_default_does_not_reformat(self, mock_logger_info):
+        q = Queue(connection=self.connection)
+        w = Worker([q], connection=self.connection)
+        name = 'a' * 90
+        job = q.enqueue(say_hello, name)
+        with mock.patch.object(Job, 'get_call_string') as get_call_string:
+            w.dequeue_job_and_maintain_ttl(10)
+        get_call_string.assert_not_called()
+        self.assertIn(job.description, mock_logger_info.call_args[0][3])
+        self.assertNotIn(name, mock_logger_info.call_args[0][3])
+
+    def test_log_max_string_length_rejects_nonpositive_values(self):
+        q = Queue(connection=self.connection)
+        for value in (0, -1):
+            with self.assertRaisesRegex(ValueError, 'must be positive'):
+                Worker([q], connection=self.connection, log_max_string_length=value)
+
+    @mock.patch('rq.worker.logger.info')
+    def test_log_max_string_length_on_dequeue_and_success(self, mock_logger_info):
+        q = Queue(connection=self.connection)
+        w = Worker([q], connection=self.connection, log_max_string_length=100)
+        name = 'a' * 90
+        job = q.enqueue(say_hello, name=name)
+        stored_description = job.description
+        self.assertNotIn(name, stored_description)
+
+        dequeued, queue = w.dequeue_job_and_maintain_ttl(10)
+        self.assertIn(name, mock_logger_info.call_args[0][3])
+        mock_logger_info.reset_mock()
+        w.perform_job(dequeued, queue, w.prepare_execution(dequeued))
+        self.assertIn(name, mock_logger_info.call_args_list[0][0][1])
+        self.assertEqual(Job.fetch(job.id, connection=self.connection).description, stored_description)
+
+    @mock.patch('rq.worker.logger.info')
+    def test_log_max_string_length_shortens_positional_arguments(self, mock_logger_info):
+        q = Queue(connection=self.connection)
+        w = Worker([q], connection=self.connection, log_max_string_length=10)
+        name = 'a' * 90
+        q.enqueue(say_hello, name)
+        w.dequeue_job_and_maintain_ttl(10)
+        self.assertIn("'aaaaaaaaa...", mock_logger_info.call_args[0][3])
+        self.assertNotIn('a' * 10, mock_logger_info.call_args[0][3])
+
+    @mock.patch('rq.worker.logger.info')
+    def test_log_max_string_length_preserves_custom_description(self, mock_logger_info):
+        q = Queue(connection=self.connection)
+        w = Worker([q], connection=self.connection, log_max_string_length=10)
+        description = 'Custom description for a job'
+        q.enqueue(say_hello, 'Frank', description=description)
+        dequeued, queue = w.dequeue_job_and_maintain_ttl(10)
+        self.assertIn(description, mock_logger_info.call_args[0][3])
+        mock_logger_info.reset_mock()
+        w.perform_job(dequeued, queue, w.prepare_execution(dequeued))
+        self.assertIn(description, mock_logger_info.call_args_list[0][0][1])
+
+    @mock.patch('rq.worker.logger.info')
+    def test_log_max_string_length_does_not_override_disabled_logging(self, mock_logger_info):
+        q = Queue(connection=self.connection)
+        w = Worker([q], connection=self.connection, log_job_description=False, log_max_string_length=100)
+        job = q.enqueue(say_hello, 'Frank')
+        with mock.patch.object(Job, 'get_call_string') as get_call_string:
+            w.dequeue_job_and_maintain_ttl(10)
+        get_call_string.assert_not_called()
+        self.assertEqual(job.id, mock_logger_info.call_args[0][3])
+
+    @mock.patch('rq.worker.logger.info')
+    def test_log_max_string_length_falls_back_when_data_cannot_be_read(self, mock_logger_info):
+        q = Queue(connection=self.connection)
+        w = Worker([q], connection=self.connection, log_max_string_length=100)
+        job = q.enqueue(say_hello, 'Frank')
+        with mock.patch.object(Job, 'get_call_string', side_effect=ValueError('bad representation')):
+            dequeued, _ = w.dequeue_job_and_maintain_ttl(10)
+        self.assertEqual(job.id, dequeued.id)
+        self.assertIn(job.description, mock_logger_info.call_args[0][3])
+
     def test_worker_configures_socket_timeout(self):
         """Ensures that the worker correctly updates Redis client connection to have a socket_timeout"""
         q = Queue(connection=self.connection)
