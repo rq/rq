@@ -58,7 +58,7 @@ redis = Redis()
 queue = Queue(connection=redis)
 
 queue.started_job_registry  # Returns StartedJobRegistry
-queue.deferred_job_registry   # Returns DeferredJobRegistry
+queue.deferred_job_registry  # Returns DeferredJobRegistry
 queue.finished_job_registry  # Returns FinishedJobRegistry
 queue.failed_job_registry  # Returns FailedJobRegistry
 queue.scheduled_job_registry  # Returns ScheduledJobRegistry

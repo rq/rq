@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import calendar
 import logging
-import time
 import warnings
 from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 
 from redis.exceptions import WatchError
@@ -14,7 +13,7 @@ from rq.serializers import resolve_serializer
 
 from .callbacks import execute_failure_callback
 from .connections import get_connection_kwargs
-from .defaults import DEFAULT_FAILURE_TTL, FORMAT_KEY_PREFIX
+from .defaults import DEFAULT_FAILURE_TTL, FORMAT_KEY_PREFIX, RQ_KEY_PREFIX
 from .exceptions import AbandonedJobError, InvalidJobOperation, NoSuchJobError
 from .job import Job, JobStatus
 from .job_lifecycle import call_exception_handlers, record_job_failure
@@ -185,13 +184,19 @@ class BaseRegistry:
         """Returns Queue object associated with this registry."""
         return Queue(self.name, connection=self.connection, serializer=self.serializer)
 
-    def get_expiration_time(self, job: Job) -> datetime:
+    def get_expiration_time(self, job: Job) -> datetime | None:
         """Returns job's expiration time.
 
         Args:
             job (Job): The Job to get the expiration
+
+        Returns:
+            datetime (Optional[datetime]): The expiration time, or None if the job never expires
         """
         score = self.connection.zscore(self.key, job.id)
+        # A TTL of -1 is stored as +inf, or as -1 in FailedJobRegistry
+        if score is not None and (score < 0 or score == float('inf')):
+            return None
         return datetime.fromtimestamp(score, timezone.utc)  # type: ignore[arg-type]
 
     def requeue(self, job_or_id: Job | str, at_front: bool = False) -> Job:
@@ -266,6 +271,11 @@ class StartedJobRegistry(BaseRegistry):
 
     key_template = FORMAT_KEY_PREFIX + ':wip:{0}'
 
+    @property
+    def cleanup_lock_key(self) -> str:
+        """Redis key of the lock held while `cleanup` handles expired executions."""
+        return f'{RQ_KEY_PREFIX}:clean_started_registry:{self.name}'
+
     def cleanup(self, timestamp: float | None = None, exception_handlers: list | None = None):
         """Handles abandoned jobs whose execution expired before `timestamp`.
 
@@ -277,65 +287,75 @@ class StartedJobRegistry(BaseRegistry):
             exception_handlers (list, optional): Handlers to call for each abandoned job.
         """
         score = timestamp if timestamp is not None else current_timestamp()
-        job_ids = self.get_expired_job_ids(score)
 
-        if not job_ids:
+        # Two overlapping cleanups would both retry or fail the same job, so only one runs at a time.
+        # The TTL only matters if this process dies before releasing; it leaves room for slow failure callbacks.
+        if not self.connection.set(self.cleanup_lock_key, 1, nx=True, ex=300):
             return
 
-        queue = self.get_queue()
-        processed_jobs = []
-        failed_jobs = []
+        try:
+            job_ids = self.get_expired_job_ids(score)
+            if not job_ids:
+                return
 
-        with self.connection.pipeline() as pipeline:
-            for job_id in job_ids:
-                try:
-                    job = self.job_class.fetch(job_id, connection=self.connection, serializer=self.serializer)
-                except NoSuchJobError:
-                    continue
+            queue = self.get_queue()
+            processed_jobs = []
+            failed_jobs = []
 
-                # Leftover registry entries after success/failure are not abandoned
-                # jobs. Only STARTED still means the worker died mid-request.
-                if job.get_status(refresh=False) != JobStatus.STARTED:
-                    continue
+            with self.connection.pipeline() as pipeline:
+                for job_id in job_ids:
+                    try:
+                        job = self.job_class.fetch(job_id, connection=self.connection, serializer=self.serializer)
+                    except NoSuchJobError:
+                        continue
 
-                # The work-horse died in another process, so there is no traceback to pass.
-                # A raising callback must not abort the batch, so log and swallow it.
-                try:
-                    execute_failure_callback(
-                        job, self.death_penalty_class, AbandonedJobError, AbandonedJobError(), None
-                    )
-                except Exception:
-                    logger.exception('%s cleanup: failure callback for job %s raised', self.__class__.__name__, job.id)
+                    # Leftover registry entries after success/failure are not abandoned
+                    # jobs. Only STARTED still means the worker died mid-request.
+                    if job.get_status(refresh=False) != JobStatus.STARTED:
+                        continue
 
-                if exception_handlers:
-                    call_exception_handlers(exception_handlers, job, AbandonedJobError, AbandonedJobError(), None)
+                    # The work-horse died in another process, so there is no traceback to pass.
+                    # A raising callback must not abort the batch, so log and swallow it.
+                    try:
+                        execute_failure_callback(
+                            job, self.death_penalty_class, AbandonedJobError, AbandonedJobError(), None
+                        )
+                    except Exception:
+                        logger.exception(
+                            '%s cleanup: failure callback for job %s raised', self.__class__.__name__, job.id
+                        )
 
-                retry = job.retries_left and job.retries_left > 0
+                    if exception_handlers:
+                        call_exception_handlers(exception_handlers, job, AbandonedJobError, AbandonedJobError(), None)
 
-                if retry:
-                    job.retry(queue, pipeline)
-                else:
-                    exc_string = (
-                        f'Moved to {FailedJobRegistry.__name__}, due to {AbandonedJobError.__name__}, at {now()}'
-                    )
-                    logger.warning('%s cleanup: %s %s', self.__class__.__name__, job.id, exc_string)
-                    record_job_failure(job, exc_string, pipeline)
-                    # Use the cached status: FAILED is still buffered in the pipeline.
-                    queue.enqueue_dependents(job, refresh_job_status=False)
-                    failed_jobs.append((job, exc_string))
+                    retry = job.retries_left and job.retries_left > 0
 
-                processed_jobs.append(job)
+                    if retry:
+                        job.retry(queue, pipeline)
+                    else:
+                        exc_string = (
+                            f'Moved to {FailedJobRegistry.__name__}, due to {AbandonedJobError.__name__}, at {now()}'
+                        )
+                        logger.warning('%s cleanup: %s %s', self.__class__.__name__, job.id, exc_string)
+                        record_job_failure(job, exc_string, pipeline)
+                        # Use the cached status: FAILED is still buffered in the pipeline.
+                        queue.enqueue_dependents(job, refresh_job_status=False)
+                        failed_jobs.append((job, exc_string))
 
-            pipeline.zremrangebyscore(self.key, 0, score)
-            pipeline.execute()
+                    processed_jobs.append(job)
 
-        # Fire failed webhooks only after the terminal failures are persisted.
-        for failed_job, exc_string in failed_jobs:
-            failed_job.send_webhooks(JobStatus.FAILED, exc_string=exc_string)
+                pipeline.zremrangebyscore(self.key, 0, score)
+                pipeline.execute()
 
-        # Release only after the commit, so promotion sees each job's persisted status.
-        for job in processed_jobs:
-            release_slot(job)
+            # Fire failed webhooks only after the terminal failures are persisted.
+            for failed_job, exc_string in failed_jobs:
+                failed_job.send_webhooks(JobStatus.FAILED, exc_string=exc_string)
+
+            # Release only after the commit, so promotion sees each job's persisted status.
+            for job in processed_jobs:
+                release_slot(job)
+        finally:
+            self.connection.delete(self.cleanup_lock_key)
 
     def add_execution(self, execution: Execution, pipeline: Pipeline, ttl: int = 0, xx: bool = False) -> int:
         """Adds an execution to a registry with expiry time of now + ttl, unless it's -1 which is set to +inf
@@ -433,8 +453,15 @@ class StartedJobRegistry(BaseRegistry):
             job (Job): The Job to remove from the registry
             pipeline (Optional['Pipeline']): The Redis Pipeline. Defaults to None.
         """
+        from .executions import Execution
+
         connection = pipeline if pipeline is not None else self.connection
-        execution_ids = [execution.composite_key for execution in job.get_executions()]
+        # Build composite keys from the registry's IDs. Do not fetch the executions: a hash
+        # can have expired or lack fields, and only the key is needed here.
+        execution_ids = [
+            Execution(id=execution_id, job_id=job.id, connection=self.connection).composite_key
+            for execution_id in job.execution_registry.get_execution_ids()
+        ]
         if execution_ids:
             connection.zrem(self.key, *execution_ids)
 
@@ -644,13 +671,13 @@ class ScheduledJobRegistry(BaseRegistry):
         Adds job to registry, scored by its execution time (in UTC).
         If datetime has no tzinfo, it will assume local timezone.
         """
-        # If datetime has no timezone, assume server's local timezone
+        # If datetime has no timezone, assume server's local timezone (with that date's DST offset)
         if not scheduled_datetime.tzinfo:
-            tz = timezone(timedelta(seconds=-(time.timezone if time.daylight == 0 else time.altzone)))
-            scheduled_datetime = scheduled_datetime.replace(tzinfo=tz)
+            scheduled_datetime = scheduled_datetime.astimezone()
 
         timestamp = calendar.timegm(scheduled_datetime.utctimetuple())
-        return self.connection.zadd(self.key, {job.id: timestamp})
+        connection = pipeline if pipeline is not None else self.connection
+        return connection.zadd(self.key, {job.id: timestamp})
 
     def remove_jobs(self, timestamp: int | None = None, pipeline: Pipeline | None = None):
         """Remove jobs whose timestamp is in the past from registry.
@@ -667,7 +694,7 @@ class ScheduledJobRegistry(BaseRegistry):
         return connection.zremrangebyscore(self.key, 0, score)
 
     def get_jobs_to_schedule(self, timestamp: int | None = None, chunk_size: int = 1000) -> list[str]:
-        """Get's a list of job IDs that should be scheduled.
+        """Gets a list of job IDs that should be scheduled.
 
         Args:
             timestamp (Optional[int]): _description_. Defaults to None.

@@ -16,8 +16,8 @@ from rq.registry import (
 from rq.results import Result
 from rq.serializers import JSONSerializer
 from rq.worker import Worker
-from tests import RQTestCase, min_redis_version
-from tests.fixtures import echo, say_hello
+from tests import RQTestCase
+from tests.fixtures import div_by_zero, echo, say_hello
 
 
 class MultipleDependencyJob(Job):
@@ -180,6 +180,8 @@ class TestQueue(RQTestCase):
         q = Queue(connection=self.connection)
         self.assertEqual(q.jobs, [])
         job = q.enqueue(say_hello)
+        self.assertEqual(q.get_job_ids(length=0), [])
+        self.assertEqual(q.get_jobs(length=0), [])
         self.assertEqual(q.jobs, [job])
 
         # Deleting job removes it from queue
@@ -276,7 +278,6 @@ class TestQueue(RQTestCase):
         self.assertEqual(job.origin, barq.name)
         self.assertEqual(job.args[0], 'for Bar', 'Bar should be dequeued second.')
 
-    @min_redis_version((6, 2, 0))
     def test_dequeue_any_reliable(self):
         """Dequeueing job from a single queue moves job to intermediate queue."""
         foo_queue = Queue('foo', connection=self.connection)
@@ -299,7 +300,6 @@ class TestQueue(RQTestCase):
         # After job is dequeued, the job ID is in the intermediate queue
         self.assertEqual(self.connection.lpos(foo_queue.intermediate_queue_key, job.id), 1)
 
-    @min_redis_version((6, 2, 0))
     def test_intermediate_queue(self):
         """Job should be stuck in intermediate queue if execution fails after dequeued."""
         queue = Queue('foo', connection=self.connection)
@@ -410,6 +410,12 @@ class TestQueue(RQTestCase):
         queue = Queue(is_async=False, connection=self.connection)
         echo_job = queue.enqueue(echo)
         self.assertIsNotNone(echo_job.ended_at)
+
+    def test_synchronous_failed_ended_at(self):
+        queue = Queue(is_async=False, connection=self.connection)
+        job = queue.enqueue(div_by_zero, 1)
+        self.assertEqual(job.get_status(), JobStatus.FAILED)
+        self.assertIsNotNone(job.ended_at)
 
     def test_enqueue_explicit_args(self):
         """enQueue(connection=self.connection) works for both implicit/explicit args."""
@@ -676,6 +682,32 @@ class TestQueue(RQTestCase):
             # Only in registry after execute, since passed in pipeline
             self.assertEqual(len(q), 3)
             self.assertEqual(q.job_ids, ['fake_job_id_3', 'fake_job_id_1', 'fake_job_id_2'])
+
+    def test_enqueue_many_rejects_duplicate_job_ids(self):
+        """enqueue_many() raises instead of saving two jobs to the same key"""
+        q = Queue(connection=self.connection)
+        with self.assertRaises(ValueError):
+            q.enqueue_many(
+                [
+                    Queue.prepare_data(say_hello, job_id='same'),
+                    Queue.prepare_data(say_hello, job_id='same'),
+                ]
+            )
+        self.assertEqual(q.count, 0)
+        self.assertFalse(self.connection.exists(Job.key_for('same')))
+
+        # Nothing is left on a caller's pipeline either, not even the queue registration
+        with self.connection.pipeline() as pipe:
+            with self.assertRaises(ValueError):
+                q.enqueue_many(
+                    [
+                        Queue.prepare_data(say_hello, job_id='same'),
+                        Queue.prepare_data(say_hello, job_id='same'),
+                    ],
+                    pipeline=pipe,
+                )
+            pipe.execute()
+        self.assertNotIn(q.name, [queue.name for queue in Queue.all(connection=self.connection)])
 
     def test_enqueue_many_with_generator(self):
         """A one-shot iterable preserves jobs with and without dependencies."""

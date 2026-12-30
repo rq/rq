@@ -24,7 +24,7 @@ from rq.results import Result
 from rq.serializers import JSONSerializer
 from rq.utils import as_text, now, utcformat
 from rq.worker import Worker
-from tests import RQTestCase, fixtures, min_redis_version
+from tests import RQTestCase, fixtures
 
 
 def close_test_loop(loop):
@@ -80,6 +80,16 @@ class TestJob(RQTestCase):
             job.args
         with self.assertRaises(DeserializationError):
             job.kwargs
+
+    def test_deserialization_error_message(self):
+        """DeserializationError shows the serializer's original error."""
+        job = Job.create(fixtures.say_hello, serializer=JSONSerializer, connection=self.connection)
+        job.data = b'invalid'
+
+        with self.assertRaises(DeserializationError) as context:
+            job.func_name
+        self.assertEqual(str(context.exception), 'JSONDecodeError: Expecting value: line 1 column 1 (char 0)')
+        self.assertIsInstance(context.exception.__cause__, json.JSONDecodeError)
 
     def test_create_param_errors(self):
         """Creation of jobs may result in errors"""
@@ -470,6 +480,31 @@ class TestJob(RQTestCase):
         serialized2 = job2.to_dict()
         serialized2.pop('meta')
         self.assertDictEqual(serialized, serialized2)
+
+    def test_unreadable_meta(self):
+        """Meta this process could not deserialize is written back by save() and save_meta() until it is changed."""
+        job = Job.create(func=fixtures.say_hello, args=('Lionel',), connection=self.connection)
+        job.save()
+        # Pickled meta naming a module this process cannot import (e.g. a type only the enqueuing app has)
+        unreadable_meta = b'cnot_an_importable_module\nOwner\n.'
+        self.connection.hset(job.key, 'meta', unreadable_meta)
+        job.refresh()
+        self.assertEqual(job.meta, {'unserialized': unreadable_meta})
+
+        job.save()
+        self.assertEqual(self.connection.hget(job.key, 'meta'), unreadable_meta)
+
+        job.save_meta()
+        self.assertEqual(self.connection.hget(job.key, 'meta'), unreadable_meta)
+
+        # Changed meta is saved as usual
+        job.meta['foo'] = 'bar'
+        job.save_meta()
+        self.assertEqual(loads(self.connection.hget(job.key, 'meta')), {'unserialized': unreadable_meta, 'foo': 'bar'})
+
+        job.meta = {'foo': 'baz'}
+        job.save()
+        self.assertEqual(loads(self.connection.hget(job.key, 'meta')), {'foo': 'baz'})
 
     def test_unpickleable_result(self):
         """Unpickleable job result doesn't crash job.save() and job.refresh()"""
@@ -960,7 +995,6 @@ class TestJob(RQTestCase):
 
         assert key == Job.redis_job_namespace_prefix + job_id
 
-    @min_redis_version((5, 0, 0))
     def test_blocking_result_fetch(self):
         # Ensure blocking waits for the time to run the job, but not right up until the timeout.
         job_sleep_seconds = 2
@@ -982,7 +1016,7 @@ class TestJob(RQTestCase):
 
         job.enqueue_at_front_on_retry = True
         job.enqueue_at_front = False
-        job.ended_at = datetime.utcnow()
+        job.ended_at = now()
         self.assertTrue(job.should_enqueue_at_front())
 
         job.enqueue_at_front_on_retry = False

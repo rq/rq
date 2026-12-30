@@ -24,7 +24,6 @@ from .defaults import (
     DEFAULT_CRON_SCHEDULER_TTL,
     DEFAULT_LOGGING_DATE_FORMAT,
     DEFAULT_LOGGING_FORMAT,
-    DEFAULT_RESULT_TTL,
     RQ_KEY_PREFIX,
 )
 from .exceptions import SchedulerNotFound, StopRequested
@@ -79,7 +78,7 @@ class CronJob:
         interval: int | None = None,
         cron: str | None = None,
         job_timeout: int | None = None,
-        result_ttl: int = DEFAULT_RESULT_TTL,
+        result_ttl: int | None = None,
         ttl: int | None = None,
         failure_ttl: int | None = None,
         meta: dict | None = None,
@@ -143,7 +142,8 @@ class CronJob:
         queue = Queue(self.queue_name, connection=connection)
         # Enqueue the job and record it in one round trip
         with connection.pipeline() as pipeline:
-            job = queue.enqueue(self.func, *self.args, **self.kwargs, **self.job_options, pipeline=pipeline)
+            # Pass args and kwargs explicitly, so the function's kwargs can have the same names as job options
+            job = queue.enqueue(self.func, args=self.args, kwargs=self.kwargs, **self.job_options, pipeline=pipeline)
             assert job.enqueued_at is not None  # narrows datetime | None for mypy
             pipeline.zadd(self.job_history_key, {job.id: job.enqueued_at.timestamp()})
             pipeline.zremrangebyrank(self.job_history_key, 0, -(DEFAULT_CRON_JOB_HISTORY_LIMIT + 1))
@@ -268,7 +268,7 @@ class CronJob:
             interval=data.get('interval'),
             cron=data.get('cron'),
             job_timeout=data.get('job_timeout'),
-            result_ttl=data.get('result_ttl', DEFAULT_RESULT_TTL),
+            result_ttl=data.get('result_ttl'),
             ttl=data.get('ttl'),
             failure_ttl=data.get('failure_ttl'),
             meta=meta,
@@ -331,7 +331,7 @@ class CronScheduler:
         interval: int | None = None,
         cron: str | None = None,
         job_timeout: int | None = None,
-        result_ttl: int = DEFAULT_RESULT_TTL,
+        result_ttl: int | None = None,
         ttl: int | None = None,
         failure_ttl: int | None = None,
         meta: dict | None = None,
@@ -681,7 +681,7 @@ def register(
     interval: int | None = None,
     cron: str | None = None,
     job_timeout: int | None = None,
-    result_ttl: int = DEFAULT_RESULT_TTL,
+    result_ttl: int | None = None,
     ttl: int | None = None,
     failure_ttl: int | None = None,
     meta: dict | None = None,

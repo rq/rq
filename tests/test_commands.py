@@ -167,3 +167,30 @@ class TestCommands(RQTestCase):
         # Worker has stopped working
         worker.refresh()
         self.assertEqual(worker.get_state(), WorkerStatus.IDLE)
+
+    def test_stopped_job_records_ended_at(self):
+        """A job stopped by the user records its end time like any other terminal outcome."""
+        connection = self.connection
+        queue = Queue('foo', connection=connection, serializer=JSONSerializer)
+        job = queue.enqueue(long_running_job, 3)
+        worker = Worker('foo', connection=connection, serializer=JSONSerializer)
+
+        p = Process(target=start_work_burst, args=('foo', worker.name, get_connection_kwargs(connection)))
+        p.start()
+        p.join(1)
+
+        time.sleep(0.1)
+
+        send_stop_job_command(connection, job_id=job.id, serializer=JSONSerializer)
+        time.sleep(0.5)
+
+        job.refresh()
+        self.assertTrue(job.is_stopped)
+        self.assertIsNotNone(job.ended_at)
+
+        # The failure result of a stopped job reports when its execution ended
+        self.assertIsNotNone(job.latest_result().execution_ended_at)
+
+        # The worker's working time accounting includes the stopped job
+        worker.refresh()
+        self.assertGreater(worker.total_working_time, 0)

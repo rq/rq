@@ -8,7 +8,7 @@ asynchronously in a worker (background) process.  Any Python function can be
 invoked asynchronously, by simply pushing a reference to the function and its
 arguments onto a queue.  This is called _enqueueing_.
 
-RQ supports Redis >= 5 and Valkey >= 7.2.
+RQ supports Redis >= 6.2 and Valkey >= 7.2.
 
 
 ## Enqueueing Jobs
@@ -17,6 +17,7 @@ To put jobs on queues, first declare a function:
 
 ```python
 import requests
+
 
 def count_words_at_url(url):
     resp = requests.get(url)
@@ -41,11 +42,11 @@ q = Queue(connection=redis_conn)  # no args implies the default queue
 
 # Delay execution of count_words_at_url('http://nvie.com')
 job = q.enqueue(count_words_at_url, 'http://nvie.com')
-print(job.result)   # => None  # Changed to job.return_value() in RQ >= 1.12.0
+print(job.result)  # => None  # Changed to job.return_value() in RQ >= 1.12.0
 
 # Now, wait a while, until the worker is finished
 time.sleep(2)
-print(job.result)   # => 889  # Changed to job.return_value() in RQ >= 1.12.0
+print(job.result)  # => 889  # Changed to job.return_value() in RQ >= 1.12.0
 ```
 
 If you want to put the work on a specific queue, simply specify its name:
@@ -93,13 +94,15 @@ to your job and not to RQ's enqueue function, this is what you do:
 
 ```python
 q = Queue('low', connection=redis_conn)
-q.enqueue(count_words_at_url,
-          ttl=30,  # This ttl will be used by RQ
-          args=('http://nvie.com',),
-          kwargs={
-              'description': 'Function description', # This is passed on to count_words_at_url
-              'ttl': 15  # This is passed on to count_words_at_url function
-          })
+q.enqueue(
+    count_words_at_url,
+    ttl=30,  # This ttl will be used by RQ
+    args=('http://nvie.com',),
+    kwargs={
+        'description': 'Function description',  # This is passed on to count_words_at_url
+        'ttl': 15,  # This is passed on to count_words_at_url function
+    },
+)
 ```
 
 For cases where the web process doesn't have access to the source code running
@@ -117,10 +120,10 @@ You can also enqueue multiple jobs in bulk with `queue.enqueue_many()` and `Queu
 
 ```python
 jobs = q.enqueue_many(
-  [
-    Queue.prepare_data(count_words_at_url, ('http://nvie.com',), job_id='my_job_id'),
-    Queue.prepare_data(count_words_at_url, ('http://nvie.com',), job_id='my_other_job_id'),
-  ]
+    [
+        Queue.prepare_data(count_words_at_url, ('http://nvie.com',), job_id='my_job_id'),
+        Queue.prepare_data(count_words_at_url, ('http://nvie.com',), job_id='my_other_job_id'),
+    ]
 )
 ```
 
@@ -128,14 +131,14 @@ which will enqueue all the jobs in a single redis `pipeline` which you can optio
 
 ```python
 with q.connection.pipeline() as pipe:
-  jobs = q.enqueue_many(
-    [
-      Queue.prepare_data(count_words_at_url, ('http://nvie.com',), job_id='my_job_id'),
-      Queue.prepare_data(count_words_at_url, ('http://nvie.com',), job_id='my_other_job_id'),
-    ],
-    pipeline=pipe
-  )
-  pipe.execute()
+    jobs = q.enqueue_many(
+        [
+            Queue.prepare_data(count_words_at_url, ('http://nvie.com',), job_id='my_job_id'),
+            Queue.prepare_data(count_words_at_url, ('http://nvie.com',), job_id='my_other_job_id'),
+        ],
+        pipeline=pipe,
+    )
+    pipe.execute()
 ```
 
 `Queue.prepare_data` accepts all arguments that `Queue.parse_args` does.
@@ -155,11 +158,11 @@ q = Queue(connection=redis_conn)  # no args implies the default queue
 
 group = Group.create(connection=redis_conn)
 jobs = group.enqueue_many(
-  queue=q,
-  job_datas=[
-    Queue.prepare_data(count_words_at_url, ('http://nvie.com',), job_id='my_job_id'),
-    Queue.prepare_data(count_words_at_url, ('http://nvie.com',), job_id='my_other_job_id'),
-  ]
+    queue=q,
+    job_datas=[
+        Queue.prepare_data(count_words_at_url, ('http://nvie.com',), job_id='my_job_id'),
+        Queue.prepare_data(count_words_at_url, ('http://nvie.com',), job_id='my_other_job_id'),
+    ],
 )
 ```
 
@@ -173,6 +176,7 @@ Existing groups can be fetched from Redis:
 
 ```python
 from rq.group import Group
+
 group = Group.fetch(id='my_group', connection=redis_conn)
 ```
 
@@ -291,7 +295,7 @@ the `Dependency` class that will allow you to dictate how to handle job failures
 The `Dependency(jobs=...)` parameter accepts:
 - a string representing a single job id
 - a Job object
-- an iteratable of job id strings and/or Job objects
+- an iterable of job id strings and/or Job objects
 - `enqueue_at_front` boolean parameter to put dependents at the front when they are enqueued
 
 Example:
@@ -305,8 +309,8 @@ queue = Queue(connection=Redis())
 job_1 = queue.enqueue(div_by_zero)
 dependency = Dependency(
     jobs=[job_1],
-    allow_failure=True,    # allow_failure defaults to False
-    enqueue_at_front=True  # enqueue_at_front defaults to False
+    allow_failure=True,  # allow_failure defaults to False
+    enqueue_at_front=True,  # enqueue_at_front defaults to False
 )
 job_2 = queue.enqueue(say_hello, depends_on=dependency)
 
@@ -337,10 +341,13 @@ To configure callback timeouts, use RQ's
 
 ```python
 from rq import Callback
-queue.enqueue(say_hello,
-              on_success=Callback(report_success),  # default callback timeout (60 seconds)
-              on_failure=Callback(report_failure, timeout=10), # 10 seconds timeout
-              on_stopped=Callback(report_stopped, timeout="2m")) # 2 minute timeout
+
+queue.enqueue(
+    say_hello,
+    on_success=Callback(report_success),  # default callback timeout (60 seconds)
+    on_failure=Callback(report_failure, timeout=10),  # 10 seconds timeout
+    on_stopped=Callback(report_stopped, timeout='2m'),  # 2 minute timeout
+)
 ```
 
 You can also pass the function as a string reference: `Callback('my_package.my_module.my_func')`
@@ -383,7 +390,7 @@ Stopped callbacks are functions that accept `job` and `connection` arguments.
 
 ```python
 def report_stopped(job, connection):
-  pass
+    pass
 ```
 
 Stopped callbacks are functions that are executed when a worker receives a command to stop
@@ -476,9 +483,13 @@ Pass a sequence of `Webhook` objects via the `webhooks` argument; each fires onl
 ```python
 from rq import Webhook
 
-queue.enqueue(say_hello,
-              webhooks=[Webhook('https://example.com/finished', job_status='finished'),
-                        Webhook('https://example.com/failed', job_status='failed', method='POST')])
+queue.enqueue(
+    say_hello,
+    webhooks=[
+        Webhook('https://example.com/finished', job_status='finished'),
+        Webhook('https://example.com/failed', job_status='failed', method='POST'),
+    ],
+)
 ```
 
 To be notified on both outcomes, pass one `Webhook` for each. The `webhooks` argument is also
@@ -537,15 +548,15 @@ q = Queue(connection=redis_conn)
 print(len(q))
 
 # Retrieving jobs
-queued_job_ids = q.job_ids # Gets a list of job IDs from the queue
-queued_jobs = q.jobs # Gets a list of enqueued job instances
-job = q.fetch_job('my_id') # Returns job having ID "my_id"
+queued_job_ids = q.job_ids  # Gets a list of job IDs from the queue
+queued_jobs = q.jobs  # Gets a list of enqueued job instances
+job = q.fetch_job('my_id')  # Returns job having ID "my_id"
 
 # Emptying a queue, this will delete all jobs in this queue
 q.empty()
 
 # Deleting a queue
-q.delete(delete_jobs=True) # Passing in `True` will remove all jobs in the queue
+q.delete(delete_jobs=True)  # Passing in `True` will remove all jobs in the queue
 # queue is now unusable. It can be recreated by enqueueing jobs to it.
 ```
 
@@ -584,15 +595,23 @@ Starting from RQ >= 0.3, there exists a similar decorator:
 ```python
 from rq.decorators import job
 
+
 @job('low', connection=my_redis_conn, timeout=5)
 def add(x, y):
     return x + y
+
 
 job = add.delay(3, 4)
 time.sleep(1)
 print(job.return_value())
 ```
 
+The decorator's `at_front` setting is a default. Pass `at_front=True` or
+`at_front=False` to `delay()` or `enqueue()` to override it for a single job.
+
+
+If `result_ttl` is omitted, decorated jobs use the worker's `default_result_ttl`
+(500 seconds by default). Set `result_ttl` on the decorator to override it.
 
 ## Bypassing workers
 

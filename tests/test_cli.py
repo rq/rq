@@ -6,13 +6,14 @@ from time import sleep
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+import click
 import pytest
 from click.testing import CliRunner
 from redis import Redis
 
 from rq import Queue
 from rq.cli import main
-from rq.cli.helpers import CliConfig, parse_function_arg, parse_schedule, read_config_file
+from rq.cli.helpers import CliConfig, parse_function_arg, parse_schedule_at, parse_schedule_in, read_config_file
 from rq.job import Job, JobStatus
 from rq.registry import FailedJobRegistry, ScheduledJobRegistry
 from rq.scheduler import RQScheduler
@@ -20,7 +21,7 @@ from rq.serializers import JSONSerializer
 from rq.timeouts import UnixSignalDeathPenalty
 from rq.worker import Worker, WorkerStatus
 from tests import RQTestCase
-from tests.fixtures import div_by_zero, say_hello
+from tests.fixtures import CustomJob, CustomQueue, div_by_zero, say_hello
 
 
 class CLITestCase(RQTestCase):
@@ -131,8 +132,24 @@ class TestRQCli(CLITestCase):
         cli_config = CliConfig(death_penalty_class='rq.job.Job')
         self.assertEqual(Job, cli_config.death_penalty_class)
 
-        with self.assertRaises(ValueError):
+        with self.assertRaises(click.BadParameter):
             CliConfig(death_penalty_class='rq.abcd')
+
+    def test_invalid_class_arguments(self):
+        """Invalid --*-class values are reported as click parameter errors"""
+        runner = CliRunner()
+        cases = [
+            ('--worker-class', 'rq.worker.NonExistantWorker'),
+            ('--job-class', 'rq.job.NonExistantJob'),
+            ('--queue-class', 'rq.queue.NonExistantQueue'),
+            ('--queue-class', 'rq.utils.get_version'),
+            ('--connection-class', 'redis.NonExistantConnection'),
+        ]
+        for option, value in cases:
+            with self.subTest(option=option, value=value):
+                result = runner.invoke(main, ['info', option, value])
+                self.assertEqual(result.exit_code, 2)
+                self.assertIn(f'Invalid value for {option}', result.output)
 
     def test_empty_nothing(self):
         """rq empty -u <url>"""
@@ -502,6 +519,21 @@ class TestRQCli(CLITestCase):
             Job(job_id, serializer=JSONSerializer, connection=self.connection).result, 'Hi there, Stranger!'
         )
 
+    def test_cli_enqueue_with_job_class(self):
+        """rq enqueue -u <url> --job-class tests.fixtures.CustomJob tests.fixtures.say_hello"""
+        runner = CliRunner()
+        args = ['enqueue', '-u', self.redis_url, '--job-class', 'tests.fixtures.CustomJob', '--job-id', 'custom']
+        with patch.object(CustomJob, 'redis_job_namespace_prefix', 'custom:job:'):
+            result = runner.invoke(main, [*args, 'tests.fixtures.say_hello'])
+            self.assert_normal_execution(result)
+            self.assertTrue(self.connection.exists('custom:job:custom'))
+            self.assertFalse(self.connection.exists('rq:job:custom'))
+
+            queue = Queue(connection=self.connection, job_class=CustomJob)
+            worker = Worker(queue, connection=self.connection, job_class=CustomJob)
+            worker.work(burst=True)
+            self.assertEqual(CustomJob.fetch('custom', connection=self.connection).result, 'Hi there, Stranger!')
+
     def test_cli_enqueue_args(self):
         """rq enqueue -u <url> tests.fixtures.echo hello ':[1, {"key": "value"}]' json:=["abc"] nojson=def"""
         queue = Queue(connection=self.connection)
@@ -619,6 +651,22 @@ class TestRQCli(CLITestCase):
 
         self.assertFalse(worker.work(True))
 
+    def test_cli_enqueue_schedule_at_front(self):
+        """rq enqueue --at-front --schedule-at puts the job at the front of the queue when it is due"""
+        queue = Queue(connection=self.connection)
+        queued_job = queue.enqueue(say_hello)
+
+        runner = CliRunner()
+        for job_id, options in (('at-front', ['--at-front']), ('at-back', [])):
+            args = ['enqueue', '-u', self.redis_url, '--job-id', job_id, '--schedule-at', '2021-01-01T00:00:00']
+            result = runner.invoke(main, [*args, *options, 'tests.fixtures.say_hello'])
+            self.assert_normal_execution(result)
+
+        scheduler = RQScheduler(queue, self.connection)
+        scheduler.acquire_locks()
+        scheduler.enqueue_scheduled_jobs()
+        self.assertEqual(queue.get_job_ids(), ['at-front', queued_job.id, 'at-back'])
+
     def test_cli_enqueue_retry(self):
         """rq enqueue -u <url> tests.fixtures.say_hello --retry-max 3 --retry-interval 10 --retry-interval 20
         --retry-interval 40"""
@@ -700,16 +748,13 @@ class TestRQCli(CLITestCase):
         self.assertNotEqual(result.exit_code, 0)
         self.assertIn('Not found', result.output)
 
-    def test_parse_schedule(self):
-        """executes the rq.cli.helpers.parse_schedule function"""
-        self.assertEqual(parse_schedule(None, '2000-01-23T23:45:01'), datetime(2000, 1, 23, 23, 45, 1))
+    def test_parse_schedule_at(self):
+        self.assertEqual(parse_schedule_at('2000-01-23T23:45:01'), datetime(2000, 1, 23, 23, 45, 1))
 
-        start = datetime.now(timezone.utc) + timedelta(minutes=5)
-        middle = parse_schedule('5m', None)
-        end = datetime.now(timezone.utc) + timedelta(minutes=5)
-        assert middle is not None and start is not None
-        self.assertGreater(middle, start)
-        self.assertLess(middle, end)
+    def test_parse_schedule_in(self):
+        current_time = datetime(2000, 1, 23, tzinfo=timezone.utc)
+        with patch('rq.cli.helpers.now', return_value=current_time):
+            self.assertEqual(parse_schedule_in('5m'), current_time + timedelta(minutes=5))
 
     def test_parse_function_arg(self):
         """executes the rq.cli.helpers.parse_function_arg function"""
@@ -882,6 +927,17 @@ class WorkerPoolCLITestCase(CLITestCase):
             main, ['worker-pool', '-u', self.redis_url, '-b', '--job-class', 'rq.job.NonExistantJob']
         )
         self.assertNotEqual(result.exit_code, 0)
+
+    def test_queue_class_argument(self):
+        """rq worker-pool -u <url> -b --queue-class tests.fixtures.CustomQueue"""
+        queue = CustomQueue('default', connection=self.connection)
+        job = queue.enqueue(say_hello)
+        runner = CliRunner()
+        result = runner.invoke(
+            main, ['worker-pool', '-u', self.redis_url, '-b', '--queue-class', 'tests.fixtures.CustomQueue']
+        )
+        self.assert_normal_execution(result)
+        self.assertEqual(job.get_status(refresh=True), JobStatus.FINISHED)
 
     def test_worker_pool_logging_options(self):
         """--quiet and --verbose logging options are supported"""

@@ -1,6 +1,9 @@
 import datetime
+import importlib
 import os
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from redis import Redis
@@ -23,6 +26,7 @@ from rq.utils import (
     import_queue_class,
     import_worker_class,
     is_nonstring_iterable,
+    missing_keys,
     normalize_config_path,
     parse_timeout,
     split_list,
@@ -36,6 +40,14 @@ from tests import RQTestCase, fixtures
 
 
 class TestUtils(RQTestCase):
+    def test_missing_keys(self):
+        self.connection.set('rq:tmp:alive', 1)
+        with patch.object(self.connection, 'exists', wraps=self.connection.exists) as exists:
+            self.assertEqual(missing_keys(self.connection, ['rq:tmp:alive']), [])
+        exists.assert_called_once()
+        self.assertEqual(missing_keys(self.connection, ['rq:tmp:alive', 'rq:tmp:gone']), ['rq:tmp:gone'])
+        self.assertEqual(missing_keys(self.connection, []), [])
+
     def test_parse_timeout(self):
         """Ensure function parse_timeout works correctly"""
         self.assertEqual(12, parse_timeout(12))
@@ -170,6 +182,24 @@ class TestUtils(RQTestCase):
         self.assertEqual(import_attribute('rq.worker.SimpleWorker'), SimpleWorker)
         self.assertRaises(ValueError, import_attribute, 'non.existent.module')
         self.assertRaises(ValueError, import_attribute, 'rq.worker.WrongWorker')
+
+    def test_import_attribute_nested_import_errors(self):
+        """Import errors raised inside the target module are not hidden"""
+        with TemporaryDirectory() as directory, patch.object(sys, 'path', [directory, *sys.path]):
+            Path(directory, 'missing_dependency.py').write_text('import not_installed\n')
+            Path(directory, 'missing_name.py').write_text('from os import not_a_name\n')
+            importlib.invalidate_caches()
+
+            with self.assertRaises(ModuleNotFoundError) as cm:
+                import_attribute('missing_dependency.func')
+            self.assertEqual(cm.exception.name, 'not_installed')
+
+            with self.assertRaises(ModuleNotFoundError) as cm:
+                import_attribute('missing_dependency.SomeClass.static_method')
+            self.assertEqual(cm.exception.name, 'not_installed')
+
+            with self.assertRaisesRegex(ImportError, 'not_a_name'):
+                import_attribute('missing_name.func')
 
     def test_ceildiv_even(self):
         """When a number is evenly divisible by another ceildiv returns the quotient"""

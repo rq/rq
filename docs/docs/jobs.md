@@ -107,13 +107,15 @@ In the last case, if you want to pass `description` and `ttl` keyword arguments
 to your job and not to RQ's enqueue function, this is what you do:
 
 ```python
-job = Job.create(count_words_at_url,
-          ttl=30,  # This ttl will be used by RQ
-          args=('http://nvie.com',),
-          kwargs={
-              'description': 'Function description', # This is passed on to count_words_at_url
-              'ttl': 15  # This is passed on to count_words_at_url function
-          })
+job = Job.create(
+    count_words_at_url,
+    ttl=30,  # This ttl will be used by RQ
+    args=('http://nvie.com',),
+    kwargs={
+        'description': 'Function description',  # This is passed on to count_words_at_url
+        'ttl': 15,  # This is passed on to count_words_at_url function
+    },
+)
 ```
 
 ### Retrieving Jobs
@@ -235,10 +237,13 @@ Note: if you want to enqueue the dependents of the job you
 are trying to cancel use the following:
 
 ```python
+from redis import Redis
 from rq import cancel_job
+
 cancel_job(
-  '2eafc1e6-48c2-464b-a0ff-88fd199d039c',
-  enqueue_dependents=True
+    '2eafc1e6-48c2-464b-a0ff-88fd199d039c',
+    connection=Redis(),
+    enqueue_dependents=True,
 )
 ```
 
@@ -276,6 +281,7 @@ the function, you can use:
 ```python
 from rq import get_current_job
 
+
 def add(x, y):
     job = get_current_job()
     print('Current job: %s' % (job.id,))
@@ -296,6 +302,7 @@ itself:
 ```python
 import socket
 
+
 def add(x, y):
     job = get_current_job()
     job.meta['handled_by'] = socket.gethostname()
@@ -314,22 +321,24 @@ The latter is used if you have a job that shouldn't be executed after a certain 
 
 ```python
 # When creating the job:
-job = Job.create(func=say_hello,
-                 result_ttl=600,  # how long (in seconds) to keep the job (if successful) and its results
-                 ttl=43,  # maximum queued time (in seconds) of the job before it's discarded.
-                )
+job = Job.create(
+    func=say_hello,
+    result_ttl=600,  # how long (in seconds) to keep the job (if successful) and its results
+    ttl=43,  # maximum queued time (in seconds) of the job before it's discarded.
+)
 
 # or when queueing a new job:
-job = q.enqueue(count_words_at_url,
-                'http://nvie.com',
-                result_ttl=600,  # how long to keep the job (if successful) and its results
-                ttl=43  # maximum queued time
-               )
+job = q.enqueue(
+    count_words_at_url,
+    'http://nvie.com',
+    result_ttl=600,  # how long to keep the job (if successful) and its results
+    ttl=43,  # maximum queued time
+)
 ```
 
 ## Job Position in Queue
 
-For user feedback or debuging it is possible to get the position of a job
+For user feedback or debugging it is possible to get the position of a job
 within the work queue. This allows to track the job processing through the
 queue.
 

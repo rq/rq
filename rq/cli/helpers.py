@@ -8,7 +8,7 @@ from enum import Enum
 from functools import partial, update_wrapper
 from json import JSONDecodeError, loads
 from shutil import get_terminal_size
-from typing import cast
+from typing import Any, cast
 
 import click
 from redis import Redis
@@ -23,7 +23,7 @@ from rq.defaults import (
     DEFAULT_WORKER_CLASS,
 )
 from rq.logutils import setup_loghandlers
-from rq.utils import import_attribute, import_job_class, import_worker_class, now, parse_timeout
+from rq.utils import import_attribute, import_job_class, import_queue_class, import_worker_class, now, parse_timeout
 from rq.worker import WorkerStatus
 
 red = partial(click.style, fg='red')
@@ -72,7 +72,7 @@ def get_redis_from_config(settings, connection_class=Redis):
         else:
             raise ValueError('REDIS_SSL is a boolean and must be "True" or "False".')
 
-    kwargs = {
+    kwargs: dict[str, Any] = {
         'host': settings.get('REDIS_HOST', 'localhost'),
         'port': settings.get('REDIS_PORT', 6379),
         'db': settings.get('REDIS_DB', 0),
@@ -319,13 +319,13 @@ def parse_function_args(arguments):
     return args, kwargs
 
 
-def parse_schedule(schedule_in, schedule_at):
-    if schedule_in is not None:
-        if schedule_at is not None:
-            raise click.BadArgumentUsage("You can't specify both --schedule-in and --schedule-at")
-        return now() + timedelta(seconds=parse_timeout(schedule_in))
-    elif schedule_at is not None:
-        return datetime.strptime(schedule_at, '%Y-%m-%dT%H:%M:%S')
+def parse_schedule_in(schedule_in: str) -> datetime:
+    seconds = cast(int, parse_timeout(schedule_in))
+    return now() + timedelta(seconds=seconds)
+
+
+def parse_schedule_at(schedule_at: str) -> datetime:
+    return datetime.strptime(schedule_at, '%Y-%m-%dT%H:%M:%S')
 
 
 class CliConfig:
@@ -354,26 +354,26 @@ class CliConfig:
 
         try:
             self.worker_class = import_worker_class(worker_class)
-        except (ImportError, AttributeError) as exc:
+        except (ImportError, AttributeError, ValueError) as exc:
             raise click.BadParameter(str(exc), param_hint='--worker-class')
         try:
             self.job_class = import_job_class(job_class)
-        except (ImportError, AttributeError) as exc:
+        except (ImportError, AttributeError, ValueError) as exc:
             raise click.BadParameter(str(exc), param_hint='--job-class')
 
         try:
             self.death_penalty_class = import_attribute(death_penalty_class)
-        except (ImportError, AttributeError) as exc:
+        except (ImportError, AttributeError, ValueError) as exc:
             raise click.BadParameter(str(exc), param_hint='--death-penalty-class')
 
         try:
-            self.queue_class = import_attribute(queue_class)
-        except (ImportError, AttributeError) as exc:
+            self.queue_class = import_queue_class(queue_class)
+        except (ImportError, AttributeError, ValueError) as exc:
             raise click.BadParameter(str(exc), param_hint='--queue-class')
 
         try:
             self.connection_class: type[Redis] = cast(type[Redis], import_attribute(connection_class))
-        except (ImportError, AttributeError) as exc:
+        except (ImportError, AttributeError, ValueError) as exc:
             raise click.BadParameter(str(exc), param_hint='--connection-class')
 
     @property

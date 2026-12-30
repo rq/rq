@@ -9,15 +9,15 @@ import redis
 from rq import Queue
 from rq.defaults import DEFAULT_MAINTENANCE_TASK_INTERVAL
 from rq.exceptions import NoSuchJobError, SchedulerNotFound
-from rq.job import Job, Retry
+from rq.job import Job, JobStatus, Retry
 from rq.registry import FinishedJobRegistry, ScheduledJobRegistry
 from rq.scheduler import RQScheduler
 from rq.serializers import JSONSerializer
 from rq.utils import current_timestamp, utcformat
 from rq.worker import Worker
-from tests import RQTestCase, find_empty_redis_database, ssl_test
+from tests import RQTestCase, find_empty_redis_database, ssl_test, system_timezone
 
-from .fixtures import kill_worker, say_hello
+from .fixtures import CustomJob, CustomQueue, kill_worker, say_hello
 
 
 class CustomRedisConnection(redis.Connection):
@@ -82,54 +82,26 @@ class TestScheduledJobRegistry(RQTestCase):
         job.save()
         registry = ScheduledJobRegistry(queue=queue)
 
-        from datetime import timezone
+        # A naive datetime is local time, at the UTC offset in effect on that date:
+        # New York is UTC-5 in January and UTC-4 in July. Unique scheduling converts it the same way.
+        with system_timezone('America/New_York'):
+            for scheduled_time, timestamp in [
+                (datetime(2019, 1, 1), 1546300800 + 5 * 3600),
+                (datetime(2019, 7, 1), 1561939200 + 4 * 3600),
+            ]:
+                registry.schedule(job, scheduled_time)
+                self.assertEqual(self.connection.zscore(registry.key, job.id), timestamp)
 
-        # If we pass in a datetime with no timezone, `schedule()`
-        # assumes local timezone so depending on your local timezone,
-        # the timestamp maybe different
-        #
-        # we need to account for the difference between a timezone
-        # with DST active and without DST active.  The time.timezone
-        # property isn't accurate when time.daylight is non-zero,
-        # we'll test both.
-        #
-        # first, time.daylight == 0 (not in DST).
-        # mock the sitatuoin for American/New_York not in DST (UTC - 5)
-        # time.timezone = 18000
-        # time.daylight = 0
-        # time.altzone = 14400
+                unique_job = Job.create('myfunc', id=f'unique-{scheduled_time.month}', connection=self.connection)
+                queue.schedule_job(unique_job, scheduled_time, unique=True)
+                self.assertEqual(self.connection.zscore(registry.key, unique_job.id), timestamp)
 
-        mock_day = mock.patch('time.daylight', 0)
-        mock_tz = mock.patch('time.timezone', 18000)
-        mock_atz = mock.patch('time.altzone', 14400)
-        with mock_tz, mock_day, mock_atz:
-            registry.schedule(job, datetime(2019, 1, 1))
-            self.assertEqual(
-                self.connection.zscore(registry.key, job.id), 1546300800 + 18000
-            )  # 2019-01-01 UTC in Unix timestamp
-
-            # second, time.daylight != 0 (in DST)
-            # mock the sitatuoin for American/New_York not in DST (UTC - 4)
-            # time.timezone = 18000
-            # time.daylight = 1
-            # time.altzone = 14400
-            mock_day = mock.patch('time.daylight', 1)
-            mock_tz = mock.patch('time.timezone', 18000)
-            mock_atz = mock.patch('time.altzone', 14400)
-            with mock_tz, mock_day, mock_atz:
-                registry.schedule(job, datetime(2019, 1, 1))
-                self.assertEqual(
-                    self.connection.zscore(registry.key, job.id), 1546300800 + 14400
-                )  # 2019-01-01 UTC in Unix timestamp
-
-            # Score is always stored in UTC even if datetime is in a different tz
-            tz = timezone(timedelta(hours=7))
-            job = Job.create('myfunc', connection=self.connection)
-            job.save()
-            registry.schedule(job, datetime(2019, 1, 1, 7, tzinfo=tz))
-            self.assertEqual(
-                self.connection.zscore(registry.key, job.id), 1546300800
-            )  # 2019-01-01 UTC in Unix timestamp
+        # Score is always stored in UTC even if datetime is in a different tz
+        tz = timezone(timedelta(hours=7))
+        job = Job.create('myfunc', connection=self.connection)
+        job.save()
+        registry.schedule(job, datetime(2019, 1, 1, 7, tzinfo=tz))
+        self.assertEqual(self.connection.zscore(registry.key, job.id), 1546300800)  # 2019-01-01 UTC in Unix timestamp
 
     def test_remove_jobs(self):
         """Removing job ids from ScheduledJobRegistry. Will be deprecated in the future."""
@@ -583,6 +555,32 @@ class TestWorker(RQTestCase):
         registry = FinishedJobRegistry(queue=queue)
         self.assertEqual(len(registry), 1)
 
+    def test_work_burst_with_job_class(self):
+        """The scheduler fetches scheduled jobs with the worker's job_class"""
+        with mock.patch.object(CustomJob, 'redis_job_namespace_prefix', 'custom:job:'):
+            queue = Queue(connection=self.connection, job_class=CustomJob)
+            job = queue.enqueue_at(datetime(2019, 1, 1, tzinfo=timezone.utc), say_hello)
+            self.assertEqual(job.get_status(), JobStatus.SCHEDULED)
+
+            worker = Worker([queue], connection=self.connection, job_class=CustomJob)
+            worker.work(burst=True, with_scheduler=True)
+
+            job.refresh()
+            self.assertEqual(job.get_status(), JobStatus.FINISHED)
+            self.assertEqual(len(ScheduledJobRegistry(queue=queue)), 0)
+            self.assertIn(job.id, FinishedJobRegistry(queue=queue, job_class=CustomJob).get_job_ids())
+
+    def test_work_burst_with_queue_class(self):
+        """The scheduler enqueues due jobs with the worker's queue_class"""
+        queue = CustomQueue(connection=self.connection)
+        job = queue.enqueue_at(datetime(2019, 1, 1, tzinfo=timezone.utc), say_hello)
+
+        worker = Worker([queue], connection=self.connection, queue_class=CustomQueue)
+        worker.work(burst=True, with_scheduler=True)
+
+        self.assertEqual(job.get_status(refresh=True), JobStatus.FINISHED)
+        self.assertEqual(self.connection.llen('rq:queue:default'), 0)
+
     def test_work_with_serializer(self):
         queue = Queue(connection=self.connection, serializer=JSONSerializer)
         worker = Worker(queues=[queue], connection=self.connection, serializer=JSONSerializer)
@@ -617,6 +615,29 @@ class TestQueue(RQTestCase):
         scheduler.enqueue_scheduled_jobs()
         self.assertEqual(len(queue), 1)
         self.assertEqual(len(registry), 0)
+
+    def test_enqueue_at_with_pipeline(self):
+        """queue.enqueue_at() with a pipeline schedules the job when the pipeline is executed"""
+        queue = Queue(connection=self.connection)
+        registry = ScheduledJobRegistry(queue=queue)
+        scheduler = RQScheduler([queue], connection=self.connection)
+        scheduler.acquire_locks()
+
+        # Discarding the pipeline writes nothing
+        pipeline = self.connection.pipeline()
+        job = queue.enqueue_at(datetime(2019, 1, 1, tzinfo=timezone.utc), say_hello, pipeline=pipeline)
+        pipeline.reset()
+        self.assertFalse(self.connection.exists(job.key))
+        self.assertEqual(len(registry), 0)
+
+        # A scheduler run before the pipeline is executed doesn't lose the job
+        pipeline = self.connection.pipeline()
+        job = queue.enqueue_at(datetime(2019, 1, 1, tzinfo=timezone.utc), say_hello, pipeline=pipeline)
+        scheduler.enqueue_scheduled_jobs()
+        pipeline.execute()
+        self.assertIn(job.id, registry)
+        scheduler.enqueue_scheduled_jobs()
+        self.assertEqual(queue.job_ids, [job.id])
 
     def test_enqueue_at_at_front(self):
         """queue.enqueue_at() accepts at_front argument. When true, job will be put at position 0
