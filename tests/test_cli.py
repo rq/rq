@@ -191,6 +191,27 @@ class TestRQCli(CLITestCase):
         self.assertNotIn(job2, registry)
         self.assertNotIn(job3, registry)
 
+    def test_requeue_skips_expired_jobs(self):
+        """rq requeue continues past jobs that expired (NoSuchJobError)"""
+        connection = Redis.from_url(self.redis_url)
+        queue = Queue('requeue', connection=connection)
+        registry = queue.failed_job_registry
+
+        runner = CliRunner()
+
+        job = queue.enqueue(div_by_zero)
+        worker = Worker([queue], connection=connection)
+        worker.work(burst=True)
+        self.assertIn(job, registry)
+
+        # An expired job ID (hash gone) must not abort requeueing the rest
+        result = runner.invoke(
+            main, ['requeue', '-u', self.redis_url, '--queue', 'requeue', 'expired-job-id', job.id]
+        )
+        self.assert_normal_execution(result)
+        self.assertIn('Unable to requeue 1 jobs', result.output)
+        self.assertNotIn(job, registry)
+
     def test_requeue_with_serializer(self):
         """rq requeue -u <url> -S <serializer> --all"""
         connection = Redis.from_url(self.redis_url)
