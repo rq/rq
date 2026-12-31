@@ -1,4 +1,5 @@
 import math
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from unittest import mock
 from unittest.mock import ANY
@@ -24,7 +25,7 @@ from rq.serializers import JSONSerializer
 from rq.utils import as_text, current_timestamp, now
 from rq.worker import Worker
 from tests import RQTestCase
-from tests.fixtures import div_by_zero, say_hello
+from tests.fixtures import div_by_zero, save_exception, say_hello
 
 
 class CustomJob(Job):
@@ -971,6 +972,18 @@ class TestStartedJobRegistry(RQTestCase):
 
         self.assertIn(job.id, failed_job_registry)
         self.assertNotIn(job, self.registry)
+
+    def test_cleanup_runs_failure_callback_outside_main_thread(self):
+        """Reading the registry from another thread, e.g. in a web app, runs the abandoned job's failure callback."""
+        job = self.queue.enqueue(say_hello, on_failure=save_exception)
+        job.set_status(JobStatus.STARTED)
+        self.connection.zadd(self.registry.key, {f'{job.id}:execution_id': 1})
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            self.assertEqual(executor.submit(self.registry.get_job_ids).result(), [])
+
+        self.assertEqual(job.get_status(), JobStatus.FAILED)
+        self.assertTrue(self.connection.exists(f'failure_callback:{job.id}'))
 
     def test_enqueue_dependents_when_parent_job_is_abandoned(self):
         """Enqueuing parent job's dependencies after moving it to FailedJobRegistry due to AbandonedJobError."""

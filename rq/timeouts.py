@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import ctypes
 import signal
 import threading
@@ -59,20 +61,37 @@ class BaseDeathPenalty:
 
 
 class UnixSignalDeathPenalty(BaseDeathPenalty):
+    _timer_penalty: TimerDeathPenalty | None = None
+
     def handle_death_penalty(self, signum, frame):
         raise self._exception(f'Task exceeded maximum timeout value ({self._timeout} seconds)')
 
     def setup_death_penalty(self):
         """Sets up an alarm signal and a signal handler that raises
         an exception after the timeout amount (expressed in seconds).
+
+        Python only allows signal handlers to be set from the main thread, so
+        other threads use a timer instead, which can't interrupt blocking calls.
         """
-        signal.signal(signal.SIGALRM, self.handle_death_penalty)
+        try:
+            signal.signal(signal.SIGALRM, self.handle_death_penalty)
+        except ValueError:
+            # TimerDeathPenalty modifies the exception class it's given, so pass it a subclass
+            exception = type(self._exception.__name__, (self._exception,), {'__module__': self._exception.__module__})
+            timer_penalty = TimerDeathPenalty(self._timeout, exception)
+            timer_penalty.setup_death_penalty()
+            self._timer_penalty = timer_penalty
+            return
         signal.alarm(self._timeout)
 
     def cancel_death_penalty(self):
         """Removes the death penalty alarm and puts back the system into
         default signal handling.
         """
+        if self._timer_penalty:
+            self._timer_penalty.cancel_death_penalty()
+            self._timer_penalty = None
+            return
         signal.alarm(0)
         signal.signal(signal.SIGALRM, signal.SIG_DFL)
 
