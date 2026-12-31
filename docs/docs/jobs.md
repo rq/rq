@@ -71,12 +71,12 @@ A job can also be created directly with `Job.create()`.
 ```python
 from rq.job import Job
 
-job = Job.create(count_words_at_url, 'http://nvie.com')
+job = Job.create(count_words_at_url, args=('http://nvie.com',), connection=redis_conn)
 print('Job id: %s' % job.id)
 q.enqueue_job(job)
 
 # create a job with a predetermined id
-job = Job.create(count_words_at url, 'http://nvie.com', id='my_job_id')
+job = Job.create(count_words_at_url, args=('http://nvie.com',), connection=redis_conn, id='my_job_id')
 ```
 
 The keyword arguments accepted by `create()` are:
@@ -95,7 +95,7 @@ The keyword arguments accepted by `create()` are:
   job will be queued.
 * `id` allows you to manually specify this job's id
 * `description` to add additional description to the job
-* `connection`
+* `connection` (required) the Redis connection to use
 * `status`
 * `origin` where this job was originally enqueued
 * `meta` a dictionary holding custom status information on this job
@@ -110,6 +110,7 @@ to your job and not to RQ's enqueue function, this is what you do:
 job = Job.create(
     count_words_at_url,
     ttl=30,  # This ttl will be used by RQ
+    connection=redis_conn,
     args=('http://nvie.com',),
     kwargs={
         'description': 'Function description',  # This is passed on to count_words_at_url
@@ -213,7 +214,6 @@ To prevent a job from running, cancel a job, use `job.cancel()`.
 from redis import Redis
 from rq.job import Job
 from rq.registry import CanceledJobRegistry
-from .queue import Queue
 
 redis = Redis()
 job = Job.fetch('my_job_id', connection=redis)
@@ -301,6 +301,7 @@ itself:
 
 ```python
 import socket
+import time
 
 
 def add(x, y):
@@ -323,6 +324,7 @@ The latter is used if you have a job that shouldn't be executed after a certain 
 # When creating the job:
 job = Job.create(
     func=say_hello,
+    connection=redis_conn,
     result_ttl=600,  # how long (in seconds) to keep the job (if successful) and its results
     ttl=43,  # maximum queued time (in seconds) of the job before it's discarded.
 )
@@ -371,13 +373,8 @@ can be accessed through `queue.failed_job_registry`.
 
 ```python
 from redis import Redis
-from rq import Queue
-from rq.job import Job
-
-
-def div_by_zero(x):
-    return x / 0
-
+from rq import Queue, Worker
+from somewhere import div_by_zero  # returns x / 0
 
 connection = Redis()
 queue = Queue(connection=connection)
