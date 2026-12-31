@@ -1,9 +1,12 @@
+import signal
 import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from rq import Queue, SimpleWorker
 from rq.registry import FailedJobRegistry, FinishedJobRegistry
 from rq.timeouts import (
+    BaseTimeoutException,
     TimerDeathPenalty,
     UnixSignalDeathPenalty,
     get_default_death_penalty_class,
@@ -55,6 +58,32 @@ class TestTimeouts(RQTestCase):
         w.work(burst=True)
         job.refresh()
         self.assertIn(job, finished_job_registry)
+
+    def test_unix_signal_death_penalty_outside_main_thread(self):
+        """UnixSignalDeathPenalty enforces the timeout in threads that can't set signal handlers."""
+
+        class ThreadTimeoutException(BaseTimeoutException):
+            pass
+
+        def run(timeout, seconds):
+            with UnixSignalDeathPenalty(timeout, ThreadTimeoutException):
+                thread_friendly_sleep_func(seconds)
+            return 'done'
+
+        handler = signal.getsignal(signal.SIGALRM)
+        exception_init = ThreadTimeoutException.__init__
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with self.assertRaisesRegex(ThreadTimeoutException, r'maximum timeout value \(1 seconds\)'):
+                executor.submit(run, 1, 10).result()
+
+            # The timer is cancelled on exit, so it can't interrupt what the thread runs next
+            self.assertEqual(executor.submit(run, 1, 0).result(), 'done')
+            executor.submit(thread_friendly_sleep_func, 1.5).result()
+
+            # A negative timeout means no timeout
+            self.assertEqual(executor.submit(run, -1, 0.1).result(), 'done')
+        self.assertEqual(signal.getsignal(signal.SIGALRM), handler)
+        self.assertIs(ThreadTimeoutException.__init__, exception_init)
 
     @patch('rq.timeouts.signal')
     def test_get_default_death_penalty_class(self, mock_signal):

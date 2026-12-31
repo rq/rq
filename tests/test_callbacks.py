@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from unittest import mock
 
@@ -170,6 +171,19 @@ class SyncJobCallback(RQTestCase):
         job = queue.enqueue(div_by_zero, on_success=Callback('tests.fixtures.save_result'))
         self.assertEqual(job.get_status(), JobStatus.FAILED)
         self.assertFalse(self.connection.exists(f'failure_callback:{job.id}'))
+
+    def test_sync_callbacks_outside_main_thread(self):
+        """Sync queues can run callbacks in any thread, e.g. in a threaded web server."""
+        queue = Queue(is_async=False, connection=self.connection)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            job = executor.submit(queue.enqueue, say_hello, on_success=save_result).result()
+            self.assertEqual(job.get_status(), JobStatus.FINISHED)
+            self.assertTrue(self.connection.exists(f'success_callback:{job.id}'))
+
+            job = executor.submit(queue.enqueue, div_by_zero, on_failure=save_exception).result()
+            self.assertEqual(job.get_status(), JobStatus.FAILED)
+            self.assertTrue(self.connection.exists(f'failure_callback:{job.id}'))
 
     def test_sync_routes_callbacks_through_execution_helpers(self):
         """Sync execution dispatches callbacks via execute_*_callback (gaining timeout
