@@ -437,6 +437,28 @@ class TestWorkerRetry(RQTestCase):
         # job1 should be retried and enqueued at the front of the queue
         self.assertEqual(queue.job_ids, [job1.id, job2.id])
 
+    def test_dependent_front_placement_does_not_override_scheduled_retry(self):
+        for returned in (False, True):
+            with self.subTest(returned=returned):
+                queue = Queue(name=f'retry-{returned}', connection=self.connection)
+                worker = Worker([queue], connection=self.connection)
+                parent = queue.enqueue(say_hello)
+                worker.work(burst=True, max_jobs=1)
+                waiting = queue.enqueue(say_hello)
+                if returned:
+                    job = queue.enqueue(return_retry, interval=30, depends_on=parent, at_front=True)
+                else:
+                    job = queue.enqueue(div_by_zero, retry=Retry(max=1, interval=30), depends_on=parent, at_front=True)
+                self.assertEqual(queue.job_ids, [job.id, waiting.id])
+
+                Worker([queue], connection=self.connection).work(burst=True, max_jobs=1)
+                self.assertEqual(job.get_status(), JobStatus.SCHEDULED)
+                ScheduledJobRegistry(queue=queue).schedule(job, datetime(2019, 1, 1, tzinfo=timezone.utc))
+                scheduler = RQScheduler([queue], connection=self.connection)
+                scheduler.acquire_locks()
+                scheduler.enqueue_scheduled_jobs()
+                self.assertEqual(queue.job_ids, [waiting.id, job.id])
+
     def test_worker_handles_enqueue_at_front_on_returned_retry(self):
         """A job that returns Retry(enqueue_at_front=True) is retried at the front of the queue"""
         queue = Queue(connection=self.connection)

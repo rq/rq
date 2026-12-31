@@ -150,6 +150,28 @@ class TestDependencies(RQTestCase):
         self.assertEqual(jobs[0].get_status(), JobStatus.QUEUED)
         q.empty()
 
+    def test_at_front_with_unfinished_dependency(self):
+        """The parent's completion time should not change the dependent's queue position."""
+        for bulk in (False, True):
+            with self.subTest(bulk=bulk):
+                q = Queue(name=f'queue-{bulk}', connection=self.connection)
+                parent = q.enqueue(say_hello)
+                waiting = q.enqueue(say_hello)
+                if bulk:
+                    front, back = q.enqueue_many(
+                        [
+                            Queue.prepare_data(say_hello, depends_on=parent, at_front=True),
+                            Queue.prepare_data(say_hello, depends_on=parent),
+                        ]
+                    )
+                else:
+                    front = q.enqueue(say_hello, depends_on=parent, at_front=True)
+                    back = q.enqueue(say_hello, depends_on=parent)
+
+                self.assertEqual(q.job_ids, [parent.id, waiting.id])
+                SimpleWorker([q], connection=q.connection).work(burst=True, max_jobs=1)
+                self.assertEqual(q.job_ids, [front.id, waiting.id, back.id])
+
     def test_enqueue_many_at_front_with_met_dependencies(self):
         """enqueue_many() honors at_front for jobs whose dependencies are already met, as enqueue() does"""
         q = Queue(connection=self.connection)

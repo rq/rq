@@ -1747,6 +1747,8 @@ class Job:
         if retry_interval:
             scheduled_datetime = now() + timedelta(seconds=retry_interval)
             self.set_status(JobStatus.SCHEDULED)
+            # Persist retry placement, even when the initial enqueue was at the front.
+            self.enqueue_at_front = self.enqueue_at_front_on_retry
             queue.schedule_job(self, scheduled_datetime, pipeline=pipeline)
             self.log.info(
                 'Job %s: scheduled for retry at %s, %s remaining',
@@ -1798,6 +1800,8 @@ class Job:
         if retry_interval:
             scheduled_datetime = now() + timedelta(seconds=retry_interval)
             self.set_status(JobStatus.SCHEDULED)
+            # Persist retry placement, even when the initial enqueue was at the front.
+            self.enqueue_at_front = self.enqueue_at_front_on_retry
             queue.schedule_job(self, scheduled_datetime, pipeline=pipeline)
             self.log.info(
                 'Job %s: scheduled for retry at %s, %s remaining', self.id, scheduled_datetime, self.retries_left
