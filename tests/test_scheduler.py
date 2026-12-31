@@ -75,6 +75,17 @@ class TestScheduledJobRegistry(RQTestCase):
         # job.id is not found
         self.assertRaises(NoSuchJobError, registry.get_scheduled_time, '123')
 
+    def test_get_scheduled_time_at_epoch(self):
+        """get_scheduled_time() returns the epoch for a job scheduled at timestamp 0"""
+        queue = Queue(connection=self.connection)
+        registry = ScheduledJobRegistry(queue=queue)
+
+        job = Job.create('myfunc', connection=self.connection)
+        job.save()
+        dt = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        registry.schedule(job, dt)
+        self.assertEqual(registry.get_scheduled_time(job), dt)
+
     def test_schedule(self):
         """Adding job with the correct score to ScheduledJobRegistry"""
         queue = Queue(connection=self.connection)

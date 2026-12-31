@@ -725,7 +725,7 @@ class ScheduledJobRegistry(BaseRegistry):
             job_id = job_or_id
 
         score = self.connection.zscore(self.key, job_id)
-        if not score:
+        if score is None:
             raise NoSuchJobError
 
         return datetime.fromtimestamp(score, tz=timezone.utc)
