@@ -514,6 +514,36 @@ class TestCronJob(RQTestCase):
         self.assertEqual(job.args, NOT_JSON_SERIALIZABLE)
         self.assertEqual(job.kwargs, NOT_JSON_SERIALIZABLE)
 
+    def test_negative_interval_is_rejected(self):
+        """A negative interval would make the scheduler busy-loop enqueueing"""
+        with self.assertRaisesRegex(ValueError, 'interval must be positive'):
+            CronJob(queue_name='default', func_name='m.f', interval=-5)
+        with self.assertRaisesRegex(ValueError, 'interval must be positive'):
+            CronJob(queue_name='default', func_name='m.f', interval=0)
+
+    def test_non_serializable_roundtrip_is_stable(self):
+        """Repeated to_dict/from_dict cycles must not corrupt the placeholder"""
+        job = CronJob(
+            queue_name='default',
+            func_name='m.f',
+            args=({1, 2, 3},),
+            kwargs={'bad': {4, 5, 6}},
+            interval=60,
+            meta={'bad': {7, 8, 9}},
+        )
+        restored = CronJob.from_dict(job.to_dict())
+        self.assertEqual(restored.args, NOT_JSON_SERIALIZABLE)
+        self.assertEqual(restored.kwargs, NOT_JSON_SERIALIZABLE)
+        self.assertEqual(restored.job_options['meta'], NOT_JSON_SERIALIZABLE)
+
+        # A second cycle used to JSON-encode the placeholder, turning args
+        # into a tuple of single characters on the next from_dict().
+        restored_twice = CronJob.from_dict(restored.to_dict())
+        self.assertEqual(restored_twice.args, NOT_JSON_SERIALIZABLE)
+        self.assertEqual(restored_twice.kwargs, NOT_JSON_SERIALIZABLE)
+        self.assertEqual(restored_twice.job_options['meta'], NOT_JSON_SERIALIZABLE)
+        self.assertEqual(restored_twice.to_dict()['args'], NOT_JSON_SERIALIZABLE)
+
     def test_to_dict_returns_json_strings_for_serializable_values(self):
         """Test that to_dict returns JSON strings for serializable args/kwargs"""
         job = CronJob(
