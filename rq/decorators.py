@@ -73,7 +73,8 @@ class job:  # noqa
                 Defaults to None.
         """
         self.queue = queue
-        self.queue_class = queue_class if queue_class else Queue
+        if queue_class:
+            self.queue_class = queue_class
         self.connection = connection
         self.timeout = timeout
         self.result_ttl = result_ttl
