@@ -391,6 +391,27 @@ class TestCronScheduler(RQTestCase):
         self.assertEqual(mock_sleep.call_count, 1, 'time.sleep should be called only once')
         mock_sleep.assert_called_once_with(15.5)  # Verify it was called with the correct interval
 
+    @patch('rq.cron.now')
+    def test_enqueue_jobs_slot_reached_during_pass(self, mock_now):
+        """A cron job that becomes due while earlier jobs are enqueued runs once per slot"""
+        clock = datetime(2023, 10, 27, 11, 59, 59, tzinfo=timezone.utc)
+        mock_now.side_effect = lambda: clock
+        scheduler = CronScheduler(connection=self.connection)
+        first = scheduler.register(func=do_nothing, queue_name=self.queue_name, interval=3600)
+        second = scheduler.register(func=say_hello, queue_name=self.queue_name, cron='* * * * *')
+        enqueue = first.enqueue
+
+        def slow_enqueue(connection):
+            nonlocal clock
+            job = enqueue(connection)
+            clock += timedelta(seconds=2)
+            return job
+
+        with patch.object(first, 'enqueue', slow_enqueue):
+            self.assertEqual(scheduler.enqueue_jobs(), [first, second])
+
+        self.assertEqual(scheduler.enqueue_jobs(), [])
+
     def test_enqueue_jobs_with_cron_strings(self):
         """Test that scheduler.register correctly handles cron-scheduled jobs"""
         scheduler = CronScheduler(connection=self.connection)
