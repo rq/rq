@@ -1275,11 +1275,12 @@ class Queue:
 
         job.origin = self.name
         job = self.setup_dependencies(job, pipeline=pipeline)
-        # Add Queue key set
-        pipe = pipeline if pipeline is not None else self.connection.pipeline()
-        pipe.sadd(self.redis_queues_keys, self.key)
-        if pipeline is None:
-            pipe.execute()
+        # Unique jobs register the queue in Lua only after the duplicate check.
+        if not unique:
+            pipe = pipeline if pipeline is not None else self.connection.pipeline()
+            pipe.sadd(self.redis_queues_keys, self.key)
+            if pipeline is None:
+                pipe.execute()
         # If we do not depend on an unfinished job, enqueue the job.
         if job.get_status(refresh=False) != JobStatus.DEFERRED:
             # Dependency(enqueue_at_front=True) applies even when the dependencies are already met
@@ -1420,7 +1421,7 @@ class Queue:
         if unique:
             # Use atomic Lua script for unique enqueue (check + save + push)
             # Note: pipeline is ignored when unique=True because the Lua script is atomic
-            save_unique_job(self.connection, self.key, job, at_front=at_front)
+            save_unique_job(self.connection, self.key, job, at_front=at_front, queues_key=self.redis_queues_keys)
         else:
             pipe = pipeline if pipeline is not None else self.connection.pipeline()
 
@@ -1453,7 +1454,7 @@ class Queue:
 
         if unique:
             # Use atomic Lua script for unique check and save (without pushing to queue)
-            save_unique_job(self.connection, self.key, job, enqueue=False)
+            save_unique_job(self.connection, self.key, job, enqueue=False, queues_key=self.redis_queues_keys)
         else:
             pipe = pipeline if pipeline is not None else self.connection.pipeline()
 
