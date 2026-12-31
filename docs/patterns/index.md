@@ -18,7 +18,6 @@ are using [Heroku Data For Redis][2] with Heroku):
 import os
 import redis
 from redis import Redis
-from rq import Queue, Connection
 from rq.worker import HerokuWorker as Worker
 
 
@@ -34,9 +33,8 @@ if not redis_url:
 conn = redis.from_url(redis_url)
 
 if __name__ == '__main__':
-    with Connection(conn):
-        worker = Worker(map(Queue, listen))
-        worker.work()
+    worker = Worker(listen, connection=conn)
+    worker.work()
 ```
 
 Then, add the command to your `Procfile`:
