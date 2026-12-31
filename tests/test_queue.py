@@ -417,6 +417,43 @@ class TestQueue(RQTestCase):
         self.assertEqual(job.get_status(), JobStatus.FAILED)
         self.assertIsNotNone(job.ended_at)
 
+    def test_synchronous_enqueue_many(self):
+        """Jobs run by enqueue_many() on a synchronous queue keep their outcome in Redis"""
+        queue = Queue(is_async=False, connection=self.connection)
+        queue.enqueue_many(
+            [
+                Queue.prepare_data(say_hello, job_id='finished'),
+                Queue.prepare_data(div_by_zero, args=(1,), job_id='failed'),
+            ]
+        )
+
+        finished = Job.fetch('finished', connection=self.connection)
+        self.assertEqual(finished.get_status(), JobStatus.FINISHED)
+        self.assertIsNotNone(finished.ended_at)
+        self.assertEqual(Job.fetch('failed', connection=self.connection).get_status(), JobStatus.FAILED)
+
+    def test_synchronous_enqueue_many_with_dependency(self):
+        """A job whose dependency was run by the same enqueue_many() call runs too"""
+        queue = Queue(is_async=False, connection=self.connection)
+        queue.enqueue_many(
+            [
+                Queue.prepare_data(say_hello, job_id='parent'),
+                Queue.prepare_data(say_hello, job_id='dependent', depends_on='parent'),
+            ]
+        )
+
+        self.assertEqual(Job.fetch('dependent', connection=self.connection).get_status(), JobStatus.FINISHED)
+        self.assertEqual(queue.deferred_job_registry.get_job_ids(), [])
+
+    def test_synchronous_enqueue_with_passed_pipeline(self):
+        """Executing the caller's pipeline doesn't reset a job that a synchronous queue already ran"""
+        queue = Queue(is_async=False, connection=self.connection)
+        with self.connection.pipeline() as pipe:
+            job = queue.enqueue(say_hello, pipeline=pipe)
+            pipe.execute()
+
+        self.assertEqual(job.get_status(), JobStatus.FINISHED)
+
     def test_enqueue_explicit_args(self):
         """enQueue(connection=self.connection) works for both implicit/explicit args."""
         q = Queue(connection=self.connection)
