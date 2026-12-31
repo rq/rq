@@ -167,6 +167,11 @@ class TestUtils(RQTestCase):
 
         self.assertEqual(get_version(DummyRedis()), (7, 1, 0))
 
+    def test_get_redis_version_with_suffix(self):
+        redis = Mock(spec=['info'])
+        redis.info.return_value = {'redis_version': '7.2.0-rc1'}
+        self.assertEqual(get_version(redis), (7, 2, 0))
+
     def test_get_redis_version_gets_cached(self):
         """Ensure get_version works properly"""
         # Parses 3 digit version numbers correctly

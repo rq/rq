@@ -471,7 +471,7 @@ def get_version(connection: Redis) -> tuple[int, int, int]:
         # Getting the connection info for each job tanks performance, we can cache it on the connection object
         if not getattr(connection, '__rq_redis_server_version', None):
             # Cast the version string to a tuple of integers. Some Redis implementations may return a float.
-            version_str = str(connection.info('server')['redis_version'])
+            version_str = str(connection.info('server')['redis_version']).partition('-')[0]
             version_parts = [int(i) for i in version_str.split('.')[:3]]
             # Ensure the version tuple has exactly three elements
             while len(version_parts) < 3:
