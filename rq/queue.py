@@ -1221,8 +1221,10 @@ class Queue:
         pipe.sadd(self.redis_queues_keys, self.key)
         # Unlike _persist_job(), don't apply job.ttl: it limits the time spent in the queue,
         # so it starts when the scheduler enqueues the job, not while the job waits here.
-        # Also clear any expiry left on the key, e.g. by an earlier job with the same id.
+        # Also clear any expiry left on its keys, e.g. by an earlier run or job with the same id.
         pipe.persist(job.key)
+        pipe.persist(job.dependents_key)
+        pipe.persist(job.dependencies_key)
         job.set_status(JobStatus.SCHEDULED, pipeline=pipe)
         job.save(pipeline=pipe)
 
