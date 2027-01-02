@@ -1983,6 +1983,25 @@ class HerokuWorkerShutdownTestCase(TimeoutTestCase, RQTestCase):
         w.handle_warm_shutdown_request()
 
 
+def test_custom_exception_logging_preserves_handlers():
+    class CompactWorker(Worker):
+        def log_exception(self, job, exc_type, exc_value, traceback):
+            self.log.error('Job %s: %s', job.id, exc_value)
+
+    connection = Mock()
+    connection.connection_pool.connection_kwargs = {}
+    handler = Mock()
+    worker = CompactWorker('foo', connection=connection, prepare_for_work=False, exception_handlers=handler)
+    worker.log = Mock()
+    job = Mock(id='123')
+    error = ValueError('bad input')
+
+    worker.handle_exception(job, ValueError, error, None)
+
+    worker.log.error.assert_called_once_with('Job %s: %s', job.id, error)
+    handler.assert_called_once_with(job, ValueError, error, None)
+
+
 class TestExceptionHandlerMessageEncoding(RQTestCase):
     def test_handle_exception_handles_non_ascii_in_exception_message(self):
         """worker.handle_exception doesn't crash on non-ascii in exception message."""
