@@ -5,7 +5,7 @@ from rq import Queue, SimpleWorker, Worker
 from rq.job import Job
 from rq.registry import ScheduledJobRegistry
 from rq.repeat import Repeat
-from rq.utils import now
+from rq.utils import now, utcformat
 from tests import RQTestCase
 from tests.fixtures import div_by_zero, say_hello
 
@@ -308,3 +308,24 @@ class TestWorkerRepeat(RQTestCase):
         worker.work(burst=True)
         # Job shouldn't be repeated
         self.assertNotIn(job.id, queue.get_job_ids())
+
+    def test_repeat_survives_a_retried_settlement(self):
+        """A write to the job hash aborts the first settlement attempt. The retry must still repeat the job."""
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(say_hello, repeat=Repeat(times=1))
+        schedule = Repeat.schedule
+        repeats_left_seen = []
+
+        def schedule_after_a_heartbeat(job, queue, pipeline=None):
+            if not repeats_left_seen:
+                # Lands between WATCH and EXEC, the way a heartbeat from the monitoring loop would.
+                self.connection.hset(job.key, 'last_heartbeat', utcformat(now()))
+            repeats_left_seen.append(job.repeats_left)
+            return schedule(job, queue, pipeline=pipeline)
+
+        with mock.patch.object(Repeat, 'schedule', side_effect=schedule_after_a_heartbeat):
+            SimpleWorker([queue], connection=self.connection).work(burst=True, max_jobs=1)
+
+        self.assertEqual(repeats_left_seen, [1, 1])
+        self.assertIn(job.id, queue.get_job_ids())
+        self.assertEqual(Job.fetch(job.id, connection=self.connection).repeats_left, 0)
