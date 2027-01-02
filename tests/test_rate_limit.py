@@ -41,6 +41,13 @@ class TestRateLimit(RQTestCase):
         with self.assertRaises(ValueError):
             RateLimit(key='test', concurrency=1.5)
 
+    def test_key_with_a_reserved_suffix_raises(self):
+        """RateLimit rejects a key whose Redis keys would collide with another limit's."""
+        with self.assertRaises(ValueError):
+            RateLimit(key='reports:allowed', concurrency=1)
+        with self.assertRaises(ValueError):
+            RateLimit(key='reports:rate_limited', concurrency=1)
+
 
 class TestRateLimitJob(RQTestCase):
     """Test rate limit fields on Job."""

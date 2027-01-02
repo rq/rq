@@ -20,9 +20,18 @@ class RateLimit:
             queued or executing at the same time.
     """
 
+    #: Suffixes that name a limit's own Redis keys, so a key must not end with one of them.
+    RESERVED_KEY_SUFFIXES = (':allowed', ':rate_limited')
+
     def __init__(self, key: str, concurrency: int):
         if not key:
             raise ValueError('key must not be empty')
+        if key.endswith(self.RESERVED_KEY_SUFFIXES):
+            raise ValueError(
+                f'key must not end with {" or ".join(repr(s) for s in self.RESERVED_KEY_SUFFIXES)}: '
+                'a limit builds its own keys as rq:rl:{key}:allowed and rq:rl:{key}:rate_limited, '
+                "so such a name would address another limit's keys"
+            )
         if not isinstance(concurrency, int) or concurrency < 1:
             raise ValueError('concurrency must be an integer of at least 1')
         self.key = key
