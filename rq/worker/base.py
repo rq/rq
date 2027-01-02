@@ -682,6 +682,16 @@ class BaseWorker:
                         break
 
                     job, queue = result
+
+                    # RQ could have been suspended while this worker was waiting for a job
+                    if is_suspended(self.connection):
+                        self.log.info('Worker %s: suspended, returning job %s to %s', self.name, job.id, queue.name)
+                        with self.connection.pipeline() as pipeline:
+                            pipeline.lrem(queue.intermediate_queue_key, 1, job.id)
+                            queue.push_job_id(job.id, pipeline=pipeline, at_front=True)
+                            pipeline.execute()
+                        continue
+
                     self.execute_job(job, queue)
                     self.heartbeat()
 
