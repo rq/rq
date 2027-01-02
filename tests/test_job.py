@@ -1067,7 +1067,7 @@ class TestJob(RQTestCase):
         async def run():
             with (
                 mock.patch('tests.fixtures.say_hello_async', slow_coro),
-                mock.patch('rq.job.threading.Event.wait', interrupting_wait),       
+                mock.patch('rq.job.threading.Event.wait', interrupting_wait),
             ):
                 job.perform()
 
