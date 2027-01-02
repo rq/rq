@@ -253,6 +253,7 @@ not placed on a queue until one of the first two jobs releases its slot. Waiting
 jobs are admitted in enqueue order, and `at_front=True` still controls where an
 admitted job is placed on its queue.
 
+Rate limit keys must be nonempty and cannot contain a colon (`:`).
 The key identifies the shared limit across all workers and queues using the same
 Redis database. A key has one concurrency setting, so every producer using that
 key must use the same `concurrency` value. If they differ, the key can admit as

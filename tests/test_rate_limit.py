@@ -32,6 +32,11 @@ class TestRateLimit(RQTestCase):
         with self.assertRaises(ValueError):
             RateLimit(key='', concurrency=1)
 
+    def test_key_with_colon_raises(self):
+        for key in ('reports:allowed', 'reports:daily'):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                RateLimit(key=key, concurrency=1)
+
     def test_invalid_concurrency_raises(self):
         """RateLimit raises ValueError for concurrency that isn't an integer >= 1."""
         with self.assertRaises(ValueError):

@@ -23,6 +23,8 @@ class RateLimit:
     def __init__(self, key: str, concurrency: int):
         if not key:
             raise ValueError('key must not be empty')
+        if ':' in key:
+            raise ValueError("key must not contain ':'")
         if not isinstance(concurrency, int) or concurrency < 1:
             raise ValueError('concurrency must be an integer of at least 1')
         self.key = key
