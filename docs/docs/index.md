@@ -156,7 +156,7 @@ from redis import Redis
 redis_conn = Redis()
 q = Queue(connection=redis_conn)  # no args implies the default queue
 
-group = Group.create(connection=redis_conn)
+group = Group.create(connection=redis_conn, name='my_group')
 jobs = group.enqueue_many(
     queue=q,
     job_datas=[
@@ -177,7 +177,7 @@ Existing groups can be fetched from Redis:
 ```python
 from rq.group import Group
 
-group = Group.fetch(id='my_group', connection=redis_conn)
+group = Group.fetch(name='my_group', connection=redis_conn)
 ```
 
 If all of a group's jobs expire or are deleted, the group is removed from Redis.
