@@ -1184,22 +1184,23 @@ class TestJob(RQTestCase):
         self.assertEqual(unawaited, [])
 
     def test_coroutine_job_handles_cancel_before_task_registered(self):
-        """If interrupted after task creation but before lock acquisition, runner cancels the task."""
-        task_created = threading.Event()
+        """If interrupted after runner starts but before lock acquisition, runner closes the coroutine and cancels."""
+        runner_entered = threading.Event()
         cancel_set = threading.Event()
-        created_tasks: list[asyncio.Task] = []
+        coro_entered = False
         caller_thread = threading.current_thread()
-        original_create_task = asyncio.create_task
+        original_current_task = asyncio.current_task
         original_wait = threading.Event.wait
         interrupted = False
 
         async def slow_coro():
+            nonlocal coro_entered
+            coro_entered = True
             await asyncio.sleep(60)
 
-        def gated_create_task(coro):
-            task = original_create_task(coro)
-            created_tasks.append(task)
-            task_created.set()
+        def gated_current_task():
+            task = original_current_task()
+            runner_entered.set()
             original_wait(cancel_set, timeout=5)
             return task
 
@@ -1208,7 +1209,7 @@ class TestJob(RQTestCase):
             if threading.current_thread() is caller_thread and timeout is not None:
                 if not interrupted:
                     interrupted = True
-                    self.assertTrue(original_wait(task_created, timeout=5))
+                    self.assertTrue(original_wait(runner_entered, timeout=5))
                     raise KeyboardInterrupt('interrupted before registration')
                 cancel_set.set()
             return original_wait(event_self, timeout=timeout)
@@ -1218,16 +1219,56 @@ class TestJob(RQTestCase):
         async def run():
             with (
                 mock.patch('tests.fixtures.say_hello_async', slow_coro),
-                mock.patch('rq.job.asyncio.create_task', gated_create_task),
+                mock.patch('rq.job.asyncio.current_task', gated_current_task),
                 mock.patch('rq.job.threading.Event.wait', interrupting_wait),
             ):
                 job.perform()
 
-        with self.assertRaises(KeyboardInterrupt):
-            asyncio.run(run())
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            with self.assertRaises(KeyboardInterrupt):
+                asyncio.run(run())
+            gc.collect()
 
-        self.assertEqual(len(created_tasks), 1)
-        self.assertTrue(created_tasks[0].cancelled())
+        self.assertFalse(coro_entered)
+        unawaited = [
+            w for w in caught if issubclass(w.category, RuntimeWarning) and 'was never awaited' in str(w.message)
+        ]
+        self.assertEqual(unawaited, [])
+
+    def test_coroutine_job_all_tasks_matches_asyncio_run_inside_running_event_loop(self):
+        """Running a coroutine job inside an active event loop does not leave an extra wrapper task in all_tasks()."""
+
+        async def inspect_and_manage_sibling_tasks():
+            other = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            gathered = await asyncio.wait_for(asyncio.gather(*other), timeout=1)
+
+            bg_cancelled = False
+
+            async def background():
+                nonlocal bg_cancelled
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    bg_cancelled = True
+                    raise
+
+            bg = asyncio.create_task(background())
+            await asyncio.sleep(0)
+            siblings = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            for t in siblings:
+                t.cancel()
+            await asyncio.gather(*siblings, return_exceptions=True)
+            return len(other), gathered, len(siblings), bg_cancelled, bg.cancelled()
+
+        job = Job.create(fixtures.say_hello_async, connection=self.connection)
+
+        async def run():
+            with mock.patch('tests.fixtures.say_hello_async', inspect_and_manage_sibling_tasks):
+                return job.perform()
+
+        result = asyncio.run(run())
+        self.assertEqual(result, (0, [], 1, True, True))
 
     def test_coroutine_job_handles_closed_loop_on_cancel_and_logs_timeout_warning(self):
         """Cancellation handles RuntimeError from call_soon_threadsafe and warns when cleanup exceeds timeout."""
