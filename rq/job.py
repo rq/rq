@@ -1941,22 +1941,23 @@ def _run_coroutine_in_thread(coro: Any) -> Any:
         'loop': None,
         'task': None,
         'cancelled': False,
-        'task_created': False,
+        'coro_started': False,
         'result': None,
         'exception': None,
     }
 
     async def runner() -> Any:
         loop = asyncio.get_running_loop()
-        task = asyncio.create_task(coro)
+        task = asyncio.current_task()
         with lock:
-            state['task_created'] = True
+            state['coro_started'] = True
+            if state['cancelled']:
+                coro.close()
+                raise asyncio.CancelledError()
             state['loop'] = loop
             state['task'] = task
-            if state['cancelled']:
-                task.cancel()
         try:
-            return await task
+            return await coro
         finally:
             with lock:
                 state['loop'] = None
@@ -1974,8 +1975,8 @@ def _run_coroutine_in_thread(coro: Any) -> Any:
             state['exception'] = exc
         finally:
             with lock:
-                task_created = state['task_created']
-            if not task_created:
+                coro_started = state['coro_started']
+            if not coro_started:
                 if runner_coro is not None:
                     runner_coro.close()
                 coro.close()
