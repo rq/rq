@@ -294,7 +294,8 @@ class StartedJobRegistry(BaseRegistry):
             return
 
         try:
-            job_ids = self.get_expired_job_ids(score)
+            # A job can have several expired executions, but must only be handled once
+            job_ids = list(dict.fromkeys(self.get_expired_job_ids(score)))
             if not job_ids:
                 return
 
@@ -310,8 +311,12 @@ class StartedJobRegistry(BaseRegistry):
                         continue
 
                     # Leftover registry entries after success/failure are not abandoned
-                    # jobs. Only STARTED still means the worker died mid-request.
-                    if job.get_status(refresh=False) != JobStatus.STARTED:
+                    # jobs. STARTED means the worker died while running the job. QUEUED means
+                    # it may have died just before that, after taking the job off the queue.
+                    status = job.get_status(refresh=False)
+                    if status != JobStatus.STARTED and not (
+                        status == JobStatus.QUEUED and self._is_queued_job_lost(job, queue, score)
+                    ):
                         continue
 
                     # The work-horse died in another process, so there is no traceback to pass.
@@ -356,6 +361,32 @@ class StartedJobRegistry(BaseRegistry):
                 release_slot(job)
         finally:
             self.connection.delete(self.cleanup_lock_key)
+
+    def _is_queued_job_lost(self, job: Job, queue: Queue, timestamp: float) -> bool:
+        """Returns whether a QUEUED job with an expired execution can no longer be picked up.
+
+        A worker listening on multiple queues pops the job without leaving it in the intermediate
+        queue. If it dies before the job is marked STARTED, only the expired execution is left.
+
+        Args:
+            job (Job): The job, whose status is QUEUED
+            queue (Queue): The queue the job belongs to
+            timestamp (float): Unix timestamp up to which executions are considered expired
+        """
+        # The job may have been enqueued to another queue since
+        if job.origin != self.name:
+            return False
+        if queue.get_job_position(job.id) is not None:
+            return False
+        # IntermediateQueue.cleanup() takes care of these
+        if self.connection.lpos(queue.intermediate_queue_key, job.id) is not None:
+            return False
+        # The job may have been requeued and taken by another worker
+        for execution_id in self.connection.zrange(job.execution_registry.key, 0, -1):
+            expiry = self.connection.zscore(self.key, f'{job.id}:{as_text(execution_id)}')
+            if expiry is not None and expiry > timestamp:
+                return False
+        return True
 
     def add_execution(self, execution: Execution, pipeline: Pipeline, ttl: int = 0, xx: bool = False) -> int:
         """Adds an execution to a registry with expiry time of now + ttl, unless it's -1 which is set to +inf
