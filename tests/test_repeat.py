@@ -37,6 +37,16 @@ class TestRepeat(RQTestCase):
         # interval must be int or iterable
         self.assertRaises(TypeError, Repeat, times=3, interval='not_a_number')
 
+        # times and intervals must be integers, not booleans or floats
+        self.assertRaises(TypeError, Repeat, times=2.5, interval=5)
+        self.assertRaises(TypeError, Repeat, times=True, interval=5)
+        self.assertRaises(TypeError, Repeat, times=3, interval=True)
+        self.assertRaises(TypeError, Repeat, times=3, interval=[5, True])
+        self.assertRaises(TypeError, Repeat, times=3, interval=[5, 1.5])
+    
+        # an empty interval iterable has no interval to schedule with
+        self.assertRaises(ValueError, Repeat, times=3, interval=[])
+
     def test_get_interval(self):
         """get_interval() returns the right repeat interval"""
         # Test with intervals list shorter than needed
