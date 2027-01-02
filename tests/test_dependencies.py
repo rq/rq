@@ -1,4 +1,5 @@
 from multiprocessing import Process
+from unittest import mock
 
 from rq import Queue, SimpleWorker, Worker
 from rq.connections import get_connection_kwargs
@@ -189,6 +190,42 @@ class TestDependencies(RQTestCase):
         self.assertTrue(0 < self.connection.ttl(jobs[0].dependencies_key) <= 100)
         # A job without ttl doesn't expire
         self.assertEqual(self.connection.ttl(jobs[1].key), -1)
+
+    def test_enqueue_many_parent_in_same_call(self):
+        """A job waits for a parent that the same enqueue_many() call saves through a passed pipeline"""
+        q = Queue(connection=self.connection)
+        with self.connection.pipeline() as pipe:
+            q.enqueue_many(
+                [
+                    Queue.prepare_data(say_hello, job_id='parent'),
+                    Queue.prepare_data(say_hello, job_id='child', depends_on='parent'),
+                ],
+                pipeline=pipe,
+            )
+            pipe.execute()
+        self.assertEqual(q.job_ids, ['parent'])
+        self.assertEqual(q.deferred_job_registry.get_job_ids(), ['child'])
+
+    def test_enqueue_many_parent_finishes_during_call(self):
+        """Each job runs once if a parent finishes while enqueue_many() registers its dependent"""
+        q = Queue(connection=self.connection)
+        worker = SimpleWorker([q], connection=self.connection)
+        parent_job = q.enqueue(say_hello)
+        register_dependency = Job.register_dependency
+
+        def finish_parent(job, pipeline=None):
+            register_dependency(job, pipeline=pipeline)
+            worker.work(burst=True)
+
+        with mock.patch.object(Job, 'register_dependency', finish_parent), self.connection.pipeline() as pipe:
+            jobs = q.enqueue_many(
+                [Queue.prepare_data(say_hello), Queue.prepare_data(say_hello, depends_on=parent_job)], pipeline=pipe
+            )
+            pipe.execute()
+        worker.work(burst=True)
+
+        self.assertEqual([len(job.results()) for job in jobs], [1, 1])
+        self.assertFalse(self.connection.exists(parent_job.dependents_key))
 
     def test_dependency_list_in_depends_on(self):
         """Enqueue with Dependency list in depends_on"""
