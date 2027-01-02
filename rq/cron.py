@@ -371,10 +371,11 @@ class CronScheduler:
 
     def enqueue_jobs(self) -> list[CronJob]:
         """Enqueue all jobs that are due to run"""
-        enqueue_time = now()
         enqueued_jobs: list[CronJob] = []
         for job in self._cron_jobs:
             if job.should_run():
+                # Read the clock after should_run(). An older time gives a cron job the same slot again.
+                enqueue_time = now()
                 job.enqueue(self.connection)
                 job.set_enqueue_time(enqueue_time)
                 enqueued_jobs.append(job)
