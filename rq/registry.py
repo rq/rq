@@ -299,8 +299,7 @@ class StartedJobRegistry(BaseRegistry):
                 return
 
             queue = self.get_queue()
-            processed_jobs = []
-            failed_jobs = []
+            retried_jobs = []
 
             with self.connection.pipeline() as pipeline:
                 for job_id in job_ids:
@@ -332,30 +331,42 @@ class StartedJobRegistry(BaseRegistry):
 
                     if retry:
                         job.retry(queue, pipeline)
+                        retried_jobs.append(job)
                     else:
                         exc_string = (
                             f'Moved to {FailedJobRegistry.__name__}, due to {AbandonedJobError.__name__}, at {now()}'
                         )
                         logger.warning('%s cleanup: %s %s', self.__class__.__name__, job.id, exc_string)
-                        record_job_failure(job, exc_string, pipeline)
-                        # Use the cached status: FAILED is still buffered in the pipeline.
-                        queue.enqueue_dependents(job, refresh_job_status=False)
-                        failed_jobs.append((job, exc_string))
-
-                    processed_jobs.append(job)
+                        self._fail_abandoned_job(job, queue, exc_string)
 
                 pipeline.zremrangebyscore(self.key, 0, score)
                 pipeline.execute()
 
-            # Fire failed webhooks only after the terminal failures are persisted.
-            for failed_job, exc_string in failed_jobs:
-                failed_job.send_webhooks(JobStatus.FAILED, exc_string=exc_string)
-
             # Release only after the commit, so promotion sees each job's persisted status.
-            for job in processed_jobs:
+            for job in retried_jobs:
                 release_slot(job)
         finally:
             self.connection.delete(self.cleanup_lock_key)
+
+    def _fail_abandoned_job(self, job: Job, queue: Queue, exc_string: str) -> None:
+        # Prepare the failure before WATCH takes a connection. Deleting an
+        # immediately expired job needs to read its status and executions.
+        with self.connection.pipeline() as failure:
+            record_job_failure(job, exc_string, failure)
+
+            def fail(pipe: Pipeline) -> dict[str, list[str]]:
+                watched = Queue(self.name, connection=pipe, job_class=queue.job_class, serializer=self.serializer)
+                ready = watched.move_dependents_to_ready(job, pipeline=pipe, refresh_job_status=False)
+                if not pipe.explicit_transaction:
+                    pipe.multi()
+                # Include the same pending writes on each WATCH retry, without a separate EXEC.
+                pipe.command_stack.extend(failure.command_stack)
+                return ready
+
+            ready = self.connection.transaction(fail, job.dependents_key, value_from_callable=True)
+        queue.enqueue_ready_jobs_by_queue(ready)
+        job.send_webhooks(JobStatus.FAILED, exc_string=exc_string)
+        release_slot(job)
 
     def add_execution(self, execution: Execution, pipeline: Pipeline, ttl: int = 0, xx: bool = False) -> int:
         """Adds an execution to a registry with expiry time of now + ttl, unless it's -1 which is set to +inf
@@ -608,6 +619,8 @@ class ReadyJobRegistry(BaseRegistry):
             return []
 
         queue = Queue(name=self.name, connection=self.connection, job_class=self.job_class, serializer=self.serializer)
+        # Read the server version before WATCH reserves a connection for enqueueing.
+        queue.get_redis_server_version()
         fetched = self.job_class.fetch_many(job_ids, connection=self.connection, serializer=self.serializer)
 
         enqueued: list[Job] = []

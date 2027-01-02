@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from redis import WatchError
+from redis.client import Pipeline
 
 from .defaults import CALLBACK_TIMEOUT, DEFAULT_FAILURE_TTL, RQ_KEY_PREFIX, UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
 from .types import FailureCallbackType, SuccessCallbackType
@@ -21,7 +22,6 @@ from .types import FailureCallbackType, SuccessCallbackType
 if TYPE_CHECKING:
     from _typeshed import ExcInfo
     from redis import Redis
-    from redis.client import Pipeline
     from typing_extensions import Unpack
 
     from .executions import Execution, ExecutionRegistry
@@ -734,10 +734,14 @@ class Job:
             jobs (list[Optional[Job]]): A list of Jobs instances, elements are None if a job_id does not exist.
         """
         parsed_ids = [parse_job_id(job_id) for job_id in job_ids]
-        with connection.pipeline() as pipeline:
-            for job_id in parsed_ids:
-                pipeline.hgetall(cls.key_for(job_id))
-            results = pipeline.execute()
+        # WATCH already holds a connection. A nested pipeline would need a second one.
+        if isinstance(connection, Pipeline) and connection.watching and not connection.explicit_transaction:
+            results = [connection.hgetall(cls.key_for(job_id)) for job_id in parsed_ids]
+        else:
+            with connection.pipeline() as pipeline:
+                for job_id in parsed_ids:
+                    pipeline.hgetall(cls.key_for(job_id))
+                results = pipeline.execute()
 
         jobs: list[Job | None] = []
         for i, job_id in enumerate(parsed_ids):
@@ -1911,11 +1915,15 @@ class Job:
             if not dependencies_ids:
                 return True
 
-        with connection.pipeline() as pipeline:
-            for key in dependencies_ids:
-                pipeline.hget(self.key_for(key), 'status')
-
-            dependencies_statuses = pipeline.execute()
+        if pipeline is not None and pipeline is self.connection:
+            dependencies_statuses = [
+                cast('bytes | None', self.connection.hget(self.key_for(key), 'status')) for key in dependencies_ids
+            ]
+        else:
+            with connection.pipeline() as pipeline:
+                for key in dependencies_ids:
+                    pipeline.hget(self.key_for(key), 'status')
+                dependencies_statuses = pipeline.execute()
 
         allowed_statuses = [JobStatus.FINISHED]
         if self.allow_dependency_failures:

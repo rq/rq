@@ -4,7 +4,9 @@ from unittest import mock
 from unittest.mock import ANY
 
 import pytest
+from redis import Redis
 
+from rq.connections import get_connection_kwargs
 from rq.defaults import DEFAULT_FAILURE_TTL
 from rq.exceptions import AbandonedJobError, InvalidJobOperation
 from rq.executions import Execution
@@ -971,6 +973,48 @@ class TestStartedJobRegistry(RQTestCase):
 
         self.assertIn(job.id, failed_job_registry)
         self.assertNotIn(job, self.registry)
+
+    def test_cleanup_enqueues_dependent_once_when_both_parents_are_abandoned(self):
+        parents = [self.queue.enqueue(say_hello) for _ in range(2)]
+        child = self.queue.enqueue(say_hello, depends_on=Dependency(jobs=parents, allow_failure=True))
+        strict = self.queue.enqueue(say_hello, depends_on=parents)
+
+        for parent in parents:
+            self.queue.remove(parent.id)
+            parent.set_status(JobStatus.STARTED)
+            self.connection.zadd(self.registry.key, {f'{parent.id}:execution': 1})
+        # A second expired execution must not release the strict dependent.
+        self.connection.zadd(self.registry.key, {f'{parents[0].id}:other': 2})
+
+        statuses_at_enqueue = []
+
+        def pause_enqueue(_job_ids):
+            statuses_at_enqueue.extend(parent.get_status() for parent in parents)
+
+        with mock.patch.object(ReadyJobRegistry, 'enqueue_jobs', side_effect=pause_enqueue):
+            self.registry.cleanup()
+
+        self.assertEqual(statuses_at_enqueue, [JobStatus.FAILED, JobStatus.FAILED])
+        self.queue.ready_job_registry.cleanup()
+        self.assertEqual(self.queue.get_job_ids(), [child.id])
+        self.assertTrue(strict.is_deferred)
+
+    def test_cleanup_with_one_connection_and_immediate_expiry(self):
+        jobs = [self.queue.enqueue(say_hello, failure_ttl=0) for _ in range(3)]
+        child = self.queue.enqueue(say_hello, depends_on=Dependency(jobs=jobs[1:], allow_failure=True))
+        for index, job in enumerate(jobs):
+            self.queue.remove(job.id)
+            job.set_status(JobStatus.STARTED)
+            self.connection.zadd(self.registry.key, {f'{job.id}:execution': index + 1})
+
+        with Redis(max_connections=1, **get_connection_kwargs(self.connection)) as connection:
+            registry = StartedJobRegistry(connection=connection)
+            registry.cleanup(timestamp=2)
+            self.assertTrue(child.is_deferred)
+            registry.cleanup()
+
+        self.assertEqual(self.connection.exists(*(job.key for job in jobs)), 0)
+        self.assertEqual(self.queue.get_job_ids(), [child.id])
 
     def test_enqueue_dependents_when_parent_job_is_abandoned(self):
         """Enqueuing parent job's dependencies after moving it to FailedJobRegistry due to AbandonedJobError."""
