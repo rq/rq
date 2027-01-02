@@ -52,13 +52,13 @@ def resolve_serializer(serializer: Serializer | str | None = None) -> Serializer
     Returns:
         serializer (Callable): An object that implements the SerializerProtocol
     """
-    if not serializer:
+    if serializer is None or (isinstance(serializer, str) and not serializer):
         return PickleSerializer
 
     if isinstance(serializer, str):
         serializer_path = serializer
         serializer = SERIALIZER_ALIASES.get(serializer_path)
-        if not serializer:
+        if serializer is None:
             serializer = cast(Serializer, import_attribute(serializer_path))
 
     if not isinstance(serializer, Serializer):

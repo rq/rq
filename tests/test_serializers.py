@@ -3,17 +3,31 @@ import pickle
 import pickletools
 import queue
 import unittest
+from unittest.mock import patch
 
 from rq.serializers import DefaultSerializer, JSONSerializer, PickleSerializer, resolve_serializer
 
 
 class TestSerializers(unittest.TestCase):
+    def test_resolve_falsy_serializer(self):
+        """A supplied serializer must not silently switch to pickle when it evaluates to False."""
+
+        class CustomJSONSerializer(JSONSerializer):
+            def __bool__(self):
+                return False
+
+        serializer = CustomJSONSerializer()
+        self.assertIs(resolve_serializer(serializer), serializer)
+        with patch.dict('rq.serializers.SERIALIZER_ALIASES', custom=serializer):
+            self.assertIs(resolve_serializer('custom'), serializer)
+
     def test_resolve_serializer(self):
         """Ensure function resolve_serializer works correctly"""
         serializer = resolve_serializer(None)
         self.assertIsNotNone(serializer)
         self.assertEqual(serializer, PickleSerializer)
         self.assertIs(DefaultSerializer, PickleSerializer)
+        self.assertIs(resolve_serializer(''), PickleSerializer)
 
         # Test round trip with pickle serializer
         test_data = {'test': 'data'}
