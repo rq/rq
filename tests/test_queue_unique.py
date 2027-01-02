@@ -27,6 +27,16 @@ class TestEnqueueJobUnique(RQTestCase):
 
         self.assertIn('unique=True is not supported with job dependencies', str(context.exception))
 
+    def test_enqueue_in_unique_rejects_dependencies_before_scheduling(self):
+        queue = Queue(connection=self.connection)
+        parent = queue.enqueue(say_hello)
+
+        with self.assertRaisesRegex(ValueError, 'unique=True is not supported with job dependencies'):
+            queue.enqueue_in(timedelta(hours=1), say_hello, job_id='child', depends_on=parent, unique=True)
+
+        self.assertIsNone(queue.fetch_job('child'))
+        self.assertNotIn('child', queue.scheduled_job_registry)
+
     def test_schedule_job_unique_raises_on_duplicate(self):
         """schedule_job with unique=True raises DuplicateJobError for duplicate job_id."""
         queue = Queue(connection=self.connection)
