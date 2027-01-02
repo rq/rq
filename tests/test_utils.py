@@ -32,6 +32,7 @@ from rq.utils import (
     split_list,
     str_to_date,
     truncate_long_string,
+    utcformat,
     utcparse,
     validate_absolute_path,
 )
@@ -56,6 +57,23 @@ class TestUtils(RQTestCase):
         self.assertEqual(720, parse_timeout('12m'))
         self.assertEqual(3600, parse_timeout('1h'))
         self.assertEqual(3600, parse_timeout('1H'))
+
+    def test_utcformat_aware_datetime(self):
+        """Aware datetimes are converted to UTC, not labelled as UTC"""
+        dt = datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=2)))
+        self.assertEqual('2026-01-01T10:00:00.000000Z', utcformat(dt))
+        self.assertEqual(dt, utcparse(utcformat(dt)))
+        # Naive datetimes are assumed to already be UTC
+        self.assertEqual('2026-01-01T12:00:00.000000Z', utcformat(datetime.datetime(2026, 1, 1, 12, 0)))
+
+        # A tzinfo whose utcoffset() is None is naive per the datetime docs,
+        # so its wall time is preserved instead of using the host timezone
+        class NoOffset(datetime.tzinfo):
+            def utcoffset(self, dt):
+                return None
+
+        dt = datetime.datetime(2026, 1, 1, 12, 0, tzinfo=NoOffset())
+        self.assertEqual('2026-01-01T12:00:00.000000Z', utcformat(dt))
 
     def test_parse_timeout_coverage_scenarios(self):
         """Test parse_timeout edge cases for coverage"""
