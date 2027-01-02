@@ -56,6 +56,11 @@ Defines the effective timeout period for a worker
 """
 
 
+DEFAULT_JOB_DESCRIPTION_MAX_LENGTH = 75
+""" The maximum representation length per argument in a generated job description.
+"""
+
+
 DEFAULT_JOB_MONITORING_INTERVAL = 30
 """ The interval in seconds for Job monitoring
 """

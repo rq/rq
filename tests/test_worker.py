@@ -38,6 +38,7 @@ from tests.fixtures import (
     create_file_after_timeout_and_setpgrp,
     div_by_zero,
     do_nothing,
+    echo,
     erroneous_callback,
     kill_worker,
     launch_process_within_worker_and_store_pid,
@@ -1530,6 +1531,29 @@ class TestWorker(RQTestCase):
         job = q.enqueue(say_hello, args=('Frank',), result_ttl=10)
         w.perform_job(job, q, w.prepare_execution(job))
         self.assertNotIn('Frank', mock_logger_info.call_args_list[0][0][1])
+
+    def test_get_job_description(self):
+        value = 'a' * 90
+        job = Job.create(echo, args=(value,), kwargs={'name': value}, connection=self.connection)
+        description = job.description
+        w = Worker('default', connection=self.connection)
+        argument = repr(value)[:75] + '...'
+        self.assertEqual(w.get_job_description(job), f'tests.fixtures.echo({argument}, name={argument})')
+
+        for length, argument in ((10, "'aaaaaaaaa..."), (100, repr(value))):
+            w = Worker('default', connection=self.connection, log_max_string_length=length)
+            self.assertEqual(w.get_job_description(job), f'tests.fixtures.echo({argument}, name={argument})')
+        self.assertEqual(job.description, description)
+
+    def test_get_job_description_preserves_stored_description(self):
+        w = Worker('default', connection=self.connection, log_max_string_length=100)
+        job = Job.create(say_hello, args=('Frank',), description='Custom description', connection=self.connection)
+        self.assertEqual(w.get_job_description(job), 'Custom description')
+
+        job = Job.create(say_hello, args=('Frank',), connection=self.connection)
+        description = job.description
+        job.data = b'invalid serialized data'
+        self.assertEqual(w.get_job_description(job), description)
 
     def test_worker_configures_socket_timeout(self):
         """Ensures that the worker correctly updates Redis client connection to have a socket_timeout"""

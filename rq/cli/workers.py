@@ -48,6 +48,11 @@ from rq.worker_pool import WorkerPool
     help='Default job monitoring interval to be used',
 )
 @click.option('--disable-job-desc-logging', is_flag=True, help='Turn off description logging.')
+@click.option(
+    '--log-max-string-length',
+    type=click.IntRange(min=1),
+    help='Maximum representation length per argument in generated job descriptions (defaults to 75).',
+)
 @click.option('--verbose', '-v', is_flag=True, help='Show more output')
 @click.option('--quiet', '-q', is_flag=True, help='Show less output')
 @click.option('--exception-handler', help='Exception handler(s) to use', multiple=True)
@@ -71,6 +76,7 @@ def worker(
     maintenance_interval,
     job_monitoring_interval,
     disable_job_desc_logging,
+    log_max_string_length,
     verbose,
     quiet,
     exception_handler,
@@ -130,6 +136,9 @@ def worker(
             )
             for queue in queues
         ]
+        worker_kwargs = {}
+        if log_max_string_length is not None:
+            worker_kwargs['log_max_string_length'] = log_max_string_length
         worker_instance = cli_config.worker_class(
             queues,
             name=name,
@@ -145,6 +154,7 @@ def worker(
             disable_default_exception_handler=disable_default_exception_handler,
             log_job_description=not disable_job_desc_logging,
             serializer=serializer,
+            **worker_kwargs,
         )
 
         # if --verbose or --quiet, use the appropriate logging level

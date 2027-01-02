@@ -15,7 +15,13 @@ from uuid import uuid4
 
 from redis import WatchError
 
-from .defaults import CALLBACK_TIMEOUT, DEFAULT_FAILURE_TTL, RQ_KEY_PREFIX, UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
+from .defaults import (
+    CALLBACK_TIMEOUT,
+    DEFAULT_FAILURE_TTL,
+    DEFAULT_JOB_DESCRIPTION_MAX_LENGTH,
+    RQ_KEY_PREFIX,
+    UNSERIALIZABLE_RETURN_VALUE_PAYLOAD,
+)
 from .types import FailureCallbackType, SuccessCallbackType
 
 if TYPE_CHECKING:
@@ -1582,14 +1588,17 @@ class Job:
         return DEFAULT_FAILURE_TTL if self.failure_ttl is None else self.failure_ttl
 
     # Representation
-    def get_call_string(self) -> str | None:  # noqa
+    def get_call_string(self, max_length: int = DEFAULT_JOB_DESCRIPTION_MAX_LENGTH) -> str | None:
         """Returns a string representation of the call, formatted as a regular
         Python function invocation statement.
+
+        Args:
+            max_length (int): Maximum representation length per argument before truncation.
 
         Returns:
             call_repr (str): The string representation
         """
-        call_repr = get_call_string(self.func_name, self.args, self.kwargs, max_length=75)
+        call_repr = get_call_string(self.func_name, self.args, self.kwargs, max_length=max_length)
         return call_repr
 
     def cleanup(self, ttl: int | None = None, pipeline: Pipeline | None = None, remove_from_queue: bool = True):
