@@ -45,6 +45,9 @@ class TestUtils(RQTestCase):
         with patch.object(self.connection, 'exists', wraps=self.connection.exists) as exists:
             self.assertEqual(missing_keys(self.connection, ['rq:tmp:alive']), [])
         exists.assert_called_once()
+        with patch.object(self.connection, 'pipeline', wraps=self.connection.pipeline) as pipeline:
+            self.assertEqual(missing_keys(self.connection, ['rq:tmp:gone']), ['rq:tmp:gone'])
+        pipeline.assert_not_called()
         self.assertEqual(missing_keys(self.connection, ['rq:tmp:alive', 'rq:tmp:gone']), ['rq:tmp:gone'])
         self.assertEqual(missing_keys(self.connection, []), [])
 
