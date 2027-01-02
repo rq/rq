@@ -138,6 +138,17 @@ Some of RQ's Lua scripts read job keys that they build inside the script instead
 Dragonfly rejects that by default with `script tried accessing undeclared key`, which breaks features such as
 concurrency rate limits and `Queue.empty()`. The flag turns the check off.
 
+[KiviDB](https://kividb.io/) works if you use a build with Lua scripting.
+With Docker, that means an image tag ending in `-full`:
+
+```console
+$ docker run -p 127.0.0.1:6379:6380 kividb/kividb:v1.3.2-full
+```
+
+The default KiviDB image does not include Lua, and some RQ features, such as concurrency rate limits and
+`Queue.empty()`, run Lua scripts. KiviDB listens on port 6380 by default, so the example above maps it to
+the usual Redis port, 6379, bound to localhost only since the example sets no password.
+
 
 ### Timeout
 
