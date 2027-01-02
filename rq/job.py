@@ -4,10 +4,11 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import warnings
 import zlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import TYPE_CHECKING, Any, cast
@@ -1543,7 +1544,11 @@ class Job:
             raise ValueError('Cannot execute job: function is None')
         result = self.func(*self.args, **self.kwargs)
         if asyncio.iscoroutine(result):
-            return asyncio.run(result)
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return asyncio.run(result)
+            return _run_coroutine_in_thread(result)
         return result
 
     def get_ttl(self, default_ttl: int | None = None) -> int | None:
@@ -1922,6 +1927,91 @@ class Job:
             allowed_statuses.append(JobStatus.FAILED)
 
         return all(status.decode() in allowed_statuses for status in dependencies_statuses if status)
+
+
+_COROUTINE_THREAD_WAIT_INTERVAL = 0.05
+_COROUTINE_THREAD_CANCEL_TIMEOUT = 1.0
+
+
+def _run_coroutine_in_thread(coro: Any) -> Any:
+    """Run a coroutine in a dedicated daemon thread when an event loop is already running."""
+    lock = threading.Lock()
+    done = threading.Event()
+    state: dict[str, Any] = {
+        'loop': None,
+        'task': None,
+        'cancelled': False,
+        'coro_started': False,
+        'result': None,
+        'exception': None,
+    }
+
+    async def runner() -> Any:
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        with lock:
+            state['coro_started'] = True
+            if state['cancelled']:
+                coro.close()
+                raise asyncio.CancelledError()
+            state['loop'] = loop
+            state['task'] = task
+        try:
+            return await coro
+        finally:
+            with lock:
+                state['loop'] = None
+                state['task'] = None
+
+    def target() -> None:
+        runner_coro = None
+        try:
+            with lock:
+                if state['cancelled']:
+                    return
+            runner_coro = runner()
+            state['result'] = asyncio.run(runner_coro)
+        except BaseException as exc:
+            state['exception'] = exc
+        finally:
+            with lock:
+                coro_started = state['coro_started']
+            if not coro_started:
+                if runner_coro is not None:
+                    runner_coro.close()
+                coro.close()
+            done.set()
+
+    thread: threading.Thread | None = None
+    try:
+        context = copy_context()
+        thread = threading.Thread(target=context.run, args=(target,), daemon=True)
+        thread.start()
+        while not done.wait(timeout=_COROUTINE_THREAD_WAIT_INTERVAL):
+            pass
+    except BaseException:
+        if thread is None or thread.ident is None:
+            coro.close()
+        else:
+            with lock:
+                state['cancelled'] = True
+                loop = state['loop']
+                task = state['task']
+                if loop is not None and task is not None and not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(task.cancel)
+                    except RuntimeError:
+                        pass
+            if not done.wait(timeout=_COROUTINE_THREAD_CANCEL_TIMEOUT):
+                logger.warning(
+                    'Async job worker thread did not finish within %.1fs after cancellation',
+                    _COROUTINE_THREAD_CANCEL_TIMEOUT,
+                )
+        raise
+
+    if state['exception'] is not None:
+        raise state['exception']
+    return state['result']
 
 
 _current_job: ContextVar[Job | None] = ContextVar('current_job', default=None)

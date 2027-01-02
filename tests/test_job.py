@@ -1,10 +1,15 @@
 import asyncio
+import gc
 import json
 import queue
+import signal
+import threading
 import time
+import warnings
 import zlib
 from datetime import datetime, timezone
 from pickle import dumps, loads
+from unittest import mock
 from uuid import uuid4
 
 from rq.defaults import CALLBACK_TIMEOUT, DEFAULT_FAILURE_TTL
@@ -22,6 +27,7 @@ from rq.registry import (
 )
 from rq.results import Result
 from rq.serializers import JSONSerializer
+from rq.timeouts import JobTimeoutException, TimerDeathPenalty, UnixSignalDeathPenalty
 from rq.utils import as_text, now, utcformat
 from rq.worker import Worker
 from tests import RQTestCase, fixtures
@@ -921,6 +927,397 @@ class TestJob(RQTestCase):
             self.assertTrue(state['task'].done())
         finally:
             close_test_loop(state['loop'])
+
+    def test_coroutine_job_runs_inside_running_event_loop(self):
+        """Coroutine jobs execute cleanly when called from an already running event loop [issue1697]."""
+        state = {}
+        job = Job.create(fixtures.record_job_loop, args=(state,), connection=self.connection)
+
+        async def run():
+            outer_loop = asyncio.get_running_loop()
+            result = job.perform()
+            self.assertIsNot(state['loop'], outer_loop)
+            self.assertTrue(outer_loop.is_running())
+            return result
+
+        try:
+            self.assertEqual(asyncio.run(run()), 42)
+            self.assertIs(state['job'], job)
+            self.assertIsNone(get_current_job())
+            self.assertTrue(state['loop'].is_closed())
+        finally:
+            if 'loop' in state:
+                close_test_loop(state['loop'])
+
+    def test_coroutine_job_propagates_exception_inside_running_event_loop(self):
+        """Failing coroutine jobs propagate exceptions and close their loop inside a running event loop."""
+        state = {}
+        error = ValueError('job failed')
+        job = Job.create(fixtures.record_job_loop, args=(state, error), connection=self.connection)
+
+        async def run():
+            return job.perform()
+
+        try:
+            with self.assertRaises(ValueError) as raised:
+                asyncio.run(run())
+            self.assertIs(raised.exception, error)
+            self.assertIs(state['job'], job)
+            self.assertIsNone(get_current_job())
+            self.assertTrue(state['loop'].is_closed())
+        finally:
+            if 'loop' in state:
+                close_test_loop(state['loop'])
+
+    def test_coroutine_job_propagates_cancellation_inside_running_event_loop(self):
+        """Cancelled coroutine jobs propagate CancelledError inside a running event loop."""
+        state = {}
+        job = Job.create(fixtures.record_job_loop, args=(state, asyncio.CancelledError()), connection=self.connection)
+
+        async def run():
+            return job.perform()
+
+        try:
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(run())
+            self.assertIs(state['job'], job)
+            self.assertIsNone(get_current_job())
+            self.assertTrue(state['loop'].is_closed())
+        finally:
+            if 'loop' in state:
+                close_test_loop(state['loop'])
+
+    def test_coroutine_job_enqueue_sync_queue_inside_running_event_loop(self):
+        """Synchronous queues (is_async=False) can run async jobs from an async context [issue1697]."""
+        q = Queue(is_async=False, connection=self.connection)
+
+        async def run():
+            return q.enqueue(fixtures.say_hello_async, name='Async')
+
+        job = asyncio.run(run())
+        self.assertEqual(job.return_value(), 'Hi there, Async!')
+
+    def test_coroutine_job_closes_coroutine_on_thread_start_failure(self):
+        """If starting the worker thread fails, the created coroutine is closed without RuntimeWarning."""
+        job = Job.create(fixtures.say_hello_async, connection=self.connection)
+
+        async def run():
+            with mock.patch('rq.job.threading.Thread.start', side_effect=RuntimeError('cannot start thread')):
+                job.perform()
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            with self.assertRaisesRegex(RuntimeError, 'cannot start thread'):
+                asyncio.run(run())
+            gc.collect()
+
+        unawaited = [
+            w for w in caught if issubclass(w.category, RuntimeWarning) and 'was never awaited' in str(w.message)
+        ]
+        self.assertEqual(unawaited, [])
+
+    def test_coroutine_job_closes_coroutine_on_asyncio_run_failure(self):
+        """If asyncio.run fails before awaiting the coroutine, both coroutines are closed cleanly."""
+        job = Job.create(fixtures.say_hello_async, connection=self.connection)
+        real_asyncio_run = asyncio.run
+
+        async def run():
+            with mock.patch('rq.job.asyncio.run', side_effect=OSError('too many open files')):
+                job.perform()
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            with self.assertRaisesRegex(OSError, 'too many open files'):
+                real_asyncio_run(run())
+            gc.collect()
+
+        unawaited = [
+            w for w in caught if issubclass(w.category, RuntimeWarning) and 'was never awaited' in str(w.message)
+        ]
+        self.assertEqual(unawaited, [])
+
+    def test_coroutine_job_cancels_worker_task_on_interrupt_inside_running_event_loop(self):
+        """Interrupting an in-flight coroutine inside a running loop cancels and waits for the worker thread."""
+        started = threading.Event()
+        cancelled = threading.Event()
+        worker_loop: list[asyncio.AbstractEventLoop] = []
+
+        async def slow_coro():
+            worker_loop.append(asyncio.get_running_loop())
+            started.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        job = Job.create(fixtures.say_hello_async, connection=self.connection)
+        caller_thread = threading.current_thread()
+        original_wait = threading.Event.wait
+        interrupted = False
+
+        def interrupting_wait(event_self, timeout=None):
+            nonlocal interrupted
+            if not interrupted and threading.current_thread() is caller_thread and timeout is not None:
+                interrupted = True
+                self.assertTrue(original_wait(started, timeout=5))
+                raise KeyboardInterrupt('interrupted')
+            return original_wait(event_self, timeout=timeout)
+
+        async def run():
+            with (
+                mock.patch('tests.fixtures.say_hello_async', slow_coro),
+                mock.patch('rq.job.threading.Event.wait', interrupting_wait),
+            ):
+                job.perform()
+
+        with self.assertRaises(KeyboardInterrupt):
+            asyncio.run(run())
+
+        self.assertTrue(cancelled.is_set())
+        self.assertTrue(worker_loop[0].is_closed())
+
+    def test_coroutine_job_respects_timer_death_penalty_inside_running_event_loop(self):
+        """TimerDeathPenalty cancels an in-flight coroutine promptly instead of waiting for completion."""
+        cancelled = threading.Event()
+        side_effect = threading.Event()
+        worker_loop: list[asyncio.AbstractEventLoop] = []
+
+        class _LocalJobTimeout(JobTimeoutException):
+            pass
+
+        async def slow_coro():
+            worker_loop.append(asyncio.get_running_loop())
+            try:
+                for _ in range(100):
+                    await asyncio.sleep(0.05)
+                side_effect.set()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        job = Job.create(fixtures.say_hello_async, connection=self.connection)
+
+        async def run():
+            with mock.patch('tests.fixtures.say_hello_async', slow_coro):
+                with TimerDeathPenalty(0.2, exception=_LocalJobTimeout):
+                    job.perform()
+
+        start = time.monotonic()
+        with self.assertRaises(_LocalJobTimeout):
+            asyncio.run(run())
+        elapsed = time.monotonic() - start
+
+        self.assertLess(elapsed, 4.0)
+        self.assertTrue(cancelled.is_set())
+        self.assertFalse(side_effect.is_set())
+        self.assertTrue(worker_loop[0].is_closed())
+
+    def test_coroutine_job_respects_unix_signal_death_penalty_inside_running_event_loop(self):
+        """UnixSignalDeathPenalty interrupts the wait safely and cancels the coroutine worker."""
+        if not hasattr(signal, 'SIGALRM'):
+            self.skipTest('SIGALRM is not available on this platform')
+
+        cancelled = threading.Event()
+        worker_loop: list[asyncio.AbstractEventLoop] = []
+
+        async def slow_coro():
+            worker_loop.append(asyncio.get_running_loop())
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        job = Job.create(fixtures.say_hello_async, connection=self.connection)
+
+        async def run():
+            with mock.patch('tests.fixtures.say_hello_async', slow_coro):
+                with UnixSignalDeathPenalty(1, exception=JobTimeoutException):
+                    job.perform()
+
+        with self.assertRaises(JobTimeoutException):
+            asyncio.run(run())
+
+        self.assertTrue(cancelled.is_set())
+        self.assertTrue(worker_loop[0].is_closed())
+
+    def test_coroutine_job_handles_cancel_before_runner_starts(self):
+        """If interrupted before target starts the runner, target exits cleanly and closes the coroutine."""
+        allow_target = threading.Event()
+        caller_thread = threading.current_thread()
+        original_wait = threading.Event.wait
+        interrupted = False
+
+        class _GatedContext:
+            def run(self, fn):
+                original_wait(allow_target, timeout=5)
+                return fn()
+
+        def interrupting_wait(event_self, timeout=None):
+            nonlocal interrupted
+            if threading.current_thread() is caller_thread and timeout is not None:
+                if not interrupted:
+                    interrupted = True
+                    raise KeyboardInterrupt('interrupted before runner')
+                allow_target.set()
+            return original_wait(event_self, timeout=timeout)
+
+        job = Job.create(fixtures.say_hello_async, connection=self.connection)
+
+        async def run():
+            with (
+                mock.patch('rq.job.copy_context', return_value=_GatedContext()),
+                mock.patch('rq.job.threading.Event.wait', interrupting_wait),
+            ):
+                job.perform()
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            with self.assertRaises(KeyboardInterrupt):
+                asyncio.run(run())
+            gc.collect()
+
+        unawaited = [
+            w for w in caught if issubclass(w.category, RuntimeWarning) and 'was never awaited' in str(w.message)
+        ]
+        self.assertEqual(unawaited, [])
+
+    def test_coroutine_job_handles_cancel_before_task_registered(self):
+        """If interrupted after runner starts but before lock acquisition, runner closes the coroutine and cancels."""
+        runner_entered = threading.Event()
+        cancel_set = threading.Event()
+        coro_entered = False
+        caller_thread = threading.current_thread()
+        original_current_task = asyncio.current_task
+        original_wait = threading.Event.wait
+        interrupted = False
+
+        async def slow_coro():
+            nonlocal coro_entered
+            coro_entered = True
+            await asyncio.sleep(60)
+
+        def gated_current_task():
+            task = original_current_task()
+            runner_entered.set()
+            original_wait(cancel_set, timeout=5)
+            return task
+
+        def interrupting_wait(event_self, timeout=None):
+            nonlocal interrupted
+            if threading.current_thread() is caller_thread and timeout is not None:
+                if not interrupted:
+                    interrupted = True
+                    self.assertTrue(original_wait(runner_entered, timeout=5))
+                    raise KeyboardInterrupt('interrupted before registration')
+                cancel_set.set()
+            return original_wait(event_self, timeout=timeout)
+
+        job = Job.create(fixtures.say_hello_async, connection=self.connection)
+
+        async def run():
+            with (
+                mock.patch('tests.fixtures.say_hello_async', slow_coro),
+                mock.patch('rq.job.asyncio.current_task', gated_current_task),
+                mock.patch('rq.job.threading.Event.wait', interrupting_wait),
+            ):
+                job.perform()
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            with self.assertRaises(KeyboardInterrupt):
+                asyncio.run(run())
+            gc.collect()
+
+        self.assertFalse(coro_entered)
+        unawaited = [
+            w for w in caught if issubclass(w.category, RuntimeWarning) and 'was never awaited' in str(w.message)
+        ]
+        self.assertEqual(unawaited, [])
+
+    def test_coroutine_job_all_tasks_matches_asyncio_run_inside_running_event_loop(self):
+        """Running a coroutine job inside an active event loop does not leave an extra wrapper task in all_tasks()."""
+
+        async def inspect_and_manage_sibling_tasks():
+            other = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            gathered = await asyncio.wait_for(asyncio.gather(*other), timeout=1)
+
+            bg_cancelled = False
+
+            async def background():
+                nonlocal bg_cancelled
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    bg_cancelled = True
+                    raise
+
+            bg = asyncio.create_task(background())
+            await asyncio.sleep(0)
+            siblings = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            for t in siblings:
+                t.cancel()
+            await asyncio.gather(*siblings, return_exceptions=True)
+            return len(other), gathered, len(siblings), bg_cancelled, bg.cancelled()
+
+        job = Job.create(fixtures.say_hello_async, connection=self.connection)
+
+        async def run():
+            with mock.patch('tests.fixtures.say_hello_async', inspect_and_manage_sibling_tasks):
+                return job.perform()
+
+        result = asyncio.run(run())
+        self.assertEqual(result, (0, [], 1, True, True))
+
+    def test_coroutine_job_handles_closed_loop_on_cancel_and_logs_timeout_warning(self):
+        """Cancellation handles RuntimeError from call_soon_threadsafe and warns when cleanup exceeds timeout."""
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        caller_thread = threading.current_thread()
+        original_wait = threading.Event.wait
+        interrupted = False
+
+        async def stuck_coro():
+            loop = asyncio.get_running_loop()
+            original_call_soon_threadsafe = loop.call_soon_threadsafe
+            loop.call_soon_threadsafe = mock.Mock(side_effect=RuntimeError('Event loop is closed'))  # type: ignore[method-assign]
+            try:
+                started.set()
+                original_wait(release, timeout=5)
+            finally:
+                loop.call_soon_threadsafe = original_call_soon_threadsafe  # type: ignore[method-assign]
+                finished.set()
+
+        def interrupting_wait(event_self, timeout=None):
+            nonlocal interrupted
+            if not interrupted and threading.current_thread() is caller_thread and timeout is not None:
+                interrupted = True
+                self.assertTrue(original_wait(started, timeout=5))
+                raise KeyboardInterrupt('interrupted')
+            return original_wait(event_self, timeout=timeout)
+
+        job = Job.create(fixtures.say_hello_async, connection=self.connection)
+
+        async def run():
+            with (
+                mock.patch('tests.fixtures.say_hello_async', stuck_coro),
+                mock.patch('rq.job.threading.Event.wait', interrupting_wait),
+                mock.patch('rq.job._COROUTINE_THREAD_CANCEL_TIMEOUT', 0.05),
+                mock.patch('rq.job.logger.warning') as mock_warning,
+            ):
+                try:
+                    job.perform()
+                finally:
+                    self.assertTrue(mock_warning.called)
+
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                asyncio.run(run())
+        finally:
+            release.set()
+            self.assertTrue(finished.wait(timeout=5))
 
     def test_get_call_string_unicode(self):
         """test call string with unicode keyword arguments"""
