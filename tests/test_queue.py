@@ -188,6 +188,53 @@ class TestQueue(RQTestCase):
         job.delete()
         self.assertEqual(q.job_ids, [])
 
+    def test_get_jobs_fetches_the_requested_slice_in_bulk(self):
+        queue = Queue(connection=self.connection, serializer=JSONSerializer)
+        before = queue.enqueue(echo, 'before')
+        first = queue.enqueue(echo, 'first')
+        queue.push_job_id('missing')
+        other = Queue('other', connection=self.connection).enqueue(echo, 'other')
+        queue.push_job_id(other.id)
+        last = queue.enqueue(echo, 'last')
+        queue.push_job_id(first.id)
+
+        with patch.object(Job, 'fetch_many', wraps=Job.fetch_many) as fetch_many:
+            jobs = queue.get_jobs(offset=1, length=4)
+
+        fetch_many.assert_called_once()
+        self.assertEqual([job.id for job in jobs], [first.id, last.id])
+        self.assertEqual([job.args[0] for job in jobs], ['first', 'last'])
+        self.assertEqual(queue.job_ids, [before.id, first.id, other.id, last.id, first.id])
+
+    def test_get_jobs_respects_custom_fetch_job(self):
+        class FilteredQueue(Queue):
+            def fetch_job(self, job_id):
+                return None
+
+        queue = FilteredQueue(connection=self.connection)
+        queue.enqueue(echo, 'hidden')
+        self.assertEqual(queue.get_jobs(), [])
+
+    def test_get_jobs_respects_instance_fetch_job(self):
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(echo, 'hidden')
+
+        with patch.object(queue, 'fetch_job', return_value=None) as fetch_job:
+            self.assertEqual(queue.get_jobs(), [])
+            fetch_job.assert_called_once_with(job.id)
+
+    def test_get_jobs_removes_expired_job_with_saved_meta(self):
+        queue = Queue(connection=self.connection)
+        first = queue.enqueue(echo, 'first')
+        expired = queue.enqueue(echo, 'expired')
+        last = queue.enqueue(echo, 'last')
+        # A late metadata update can recreate the hash after the job expires.
+        self.connection.delete(expired.key)
+        expired.save_meta()
+
+        self.assertEqual(queue.get_jobs(), [first, last])
+        self.assertEqual(queue.job_ids, [first.id, last.id])
+
     def test_compact(self):
         """Queue.compact() removes non-existing jobs."""
         q = Queue(connection=self.connection)
