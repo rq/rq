@@ -53,6 +53,21 @@ class QueueCallbackTestCase(RQTestCase):
         job = Job.fetch(id=job.id, connection=self.connection)
         self.assertEqual(job.success_callback, print)
 
+    def test_cython_function_callback(self):
+        """Cython functions (type cython_function_or_method) are accepted as callbacks."""
+
+        class cython_function_or_method:
+            def __init__(self):
+                self.__module__ = 'tests.fixtures'
+                self.__qualname__ = 'save_result'
+                self.__name__ = 'save_result'
+
+            def __call__(self, job, connection, result):
+                pass
+
+        callback = Callback(cython_function_or_method())
+        self.assertEqual(callback.name, 'tests.fixtures.save_result')
+
     def test_enqueue_with_failure_callback(self):
         """queue.enqueue* methods with on_failure is persisted correctly"""
         queue = Queue(connection=self.connection)

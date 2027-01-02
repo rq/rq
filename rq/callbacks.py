@@ -15,7 +15,12 @@ if TYPE_CHECKING:
 
 class Callback:
     def __init__(self, func: str | Callable[..., Any], timeout: Any | None = None):
-        if not isinstance(func, str) and not inspect.isfunction(func) and not inspect.isbuiltin(func):
+        if (
+            not isinstance(func, str)
+            and not inspect.isfunction(func)
+            and not inspect.isbuiltin(func)
+            and type(func).__name__ != 'cython_function_or_method'
+        ):
             raise ValueError('Callback `func` must be a string or function')
 
         self.func = func
