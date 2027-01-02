@@ -1298,7 +1298,9 @@ class Queue:
         ):
             raise ValueError('rate_limit is not supported with custom job or queue key prefixes')
 
-    def _enqueue_rate_limited_job(self, job: Job, pipeline: Pipeline | None = None, at_front: bool = False) -> Job:
+    def _enqueue_rate_limited_job(
+        self, job: Job, pipeline: Pipeline | None = None, at_front: bool = False, *, requeue: bool = False
+    ) -> Job:
         """Enqueue a job through the rate limit registry.
 
         Saves the job as rate_limited and adds it to the waiting set atomically, then fills
@@ -1312,6 +1314,7 @@ class Queue:
             at_front (bool): Whether the job should be pushed to the front of its queue when
                 promoted. Persisted on the job so the (possibly later, cross-worker) promotion
                 can honor it.
+            requeue (bool): Reset the job's execution state and expiry when requeuing it from a registry.
 
         Returns:
             Job: The job
@@ -1328,6 +1331,8 @@ class Queue:
         if at_front:
             job.enqueue_at_front = True
         pipe = pipeline if pipeline is not None else self.connection.pipeline()
+        if requeue:
+            job._prepare_for_requeue(pipe)
         registry.register(job.rate_limit_concurrency, pipe)
         job.save(pipeline=pipe)
         job.cleanup(ttl=job.ttl, pipeline=pipe)

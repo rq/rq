@@ -22,7 +22,7 @@ from rq.registry import (
 )
 from rq.serializers import JSONSerializer
 from rq.utils import as_text, current_timestamp, now
-from rq.worker import Worker
+from rq.worker import SimpleWorker, Worker
 from tests import RQTestCase
 from tests.fixtures import div_by_zero, say_hello
 
@@ -664,6 +664,23 @@ class TestFailedJobRegistry(RQTestCase):
 
         job.refresh()
         self.assertEqual(job.get_status(), JobStatus.QUEUED)
+
+    def test_requeue_restores_queue_ttl(self):
+        """Requeued jobs and their dependency links should no longer expire with the failure."""
+        queue = Queue(connection=self.connection)
+        parent = queue.enqueue(say_hello)
+        job = queue.enqueue(div_by_zero, depends_on=parent, failure_ttl=60)
+        queue.enqueue(say_hello, depends_on=job)
+        expiring = queue.enqueue(div_by_zero, ttl=600, failure_ttl=60)
+        SimpleWorker([queue], connection=self.connection).work(burst=True)
+
+        queue.failed_job_registry.requeue(job.id)
+        queue.failed_job_registry.requeue(expiring.id)
+
+        self.assertEqual(self.connection.ttl(job.key), -1)
+        self.assertEqual(self.connection.ttl(job.dependencies_key), -1)
+        self.assertEqual(self.connection.ttl(job.dependents_key), -1)
+        self.assertTrue(60 < self.connection.ttl(expiring.key) <= 600)
 
     def test_requeue_with_serializer(self):
         """FailedJobRegistry.requeue works properly (with serializer)"""
