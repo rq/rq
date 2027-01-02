@@ -1410,10 +1410,8 @@ class BaseWorker:
 
         self._work_horse_killed_handler(job, retpid, ret_val, rusage)
 
-    def prepare_job_execution(self, job: Job, remove_from_intermediate_queue: bool = False) -> None:
-        """Performs misc bookkeeping like updating states prior to
-        job execution.
-        """
+    def prepare_job_execution(self, job: Job) -> None:
+        """Record the worker and start time on the job, refresh heartbeats and update the process title."""
         self.log.debug('Worker %s: preparing for execution of job ID %s', self.name, job.id)
         with self.connection.pipeline() as pipeline:
             heartbeat_ttl = self.get_heartbeat_ttl(job)
@@ -1421,12 +1419,6 @@ class BaseWorker:
             job.heartbeat(now(), heartbeat_ttl, pipeline=pipeline)
 
             job.prepare_for_execution(self.name, pipeline=pipeline)
-            pipeline.persist(job.key)
-            if remove_from_intermediate_queue:
-                from ..queue import Queue
-
-                queue = Queue(job.origin, connection=self.connection)
-                pipeline.lrem(queue.intermediate_queue_key, 1, job.id)
             pipeline.execute()
             self.log.debug('Worker %s: job preparation finished.', self.name)
 
@@ -1466,11 +1458,11 @@ class BaseWorker:
             with self.connection.pipeline() as pipeline:
                 job.set_status(JobStatus.FAILED, pipeline=pipeline)
                 self.cleanup_execution(job, pipeline=pipeline, execution=execution)
-                job.failed_job_registry.add(job, ttl=job.failure_ttl, exc_string='', pipeline=pipeline)
+                job.failed_job_registry.add(job, ttl=job.get_failure_ttl(), exc_string='', pipeline=pipeline)
 
                 Result.create_max_retries_exceeded(
                     job,
-                    job.failure_ttl,
+                    job.get_failure_ttl(),
                     return_value=retry,
                     worker_name=self.name,
                     pipeline=pipeline,
@@ -1698,8 +1690,7 @@ class BaseWorker:
             bool: True after finished.
         """
         try:
-            remove_from_intermediate_queue = len(self.queues) == 1
-            self.prepare_job_execution(job, remove_from_intermediate_queue)
+            self.prepare_job_execution(job)
 
             job.started_at = now()
             timeout = job.timeout or self.queue_class.DEFAULT_TIMEOUT

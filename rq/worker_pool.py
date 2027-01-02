@@ -68,6 +68,7 @@ class WorkerPool:
         self.name: str = uuid4().hex
         self._burst: bool = True
         self._sleep: int = 0
+        self._logging_level: str = 'INFO'
         self.status: self.Status = self.Status.IDLE  # type: ignore
         self.worker_class: type[BaseWorker] = worker_class
         self.serializer: Serializer = serializer
@@ -157,7 +158,7 @@ class WorkerPool:
             delta = self.num_workers - len(self.worker_dict)
             if delta:
                 for i in range(delta):
-                    self.start_worker(burst=self._burst, _sleep=self._sleep)
+                    self.start_worker(burst=self._burst, _sleep=self._sleep, logging_level=self._logging_level)
 
     def get_worker_process(
         self,
@@ -234,6 +235,7 @@ class WorkerPool:
 
     def start(self, burst: bool = False, logging_level: str = 'INFO'):
         self._burst = burst
+        self._logging_level = logging_level
         respawn = not burst  # Don't respawn workers if burst mode is on
         setup_loghandlers(logging_level, DEFAULT_LOGGING_DATE_FORMAT, DEFAULT_LOGGING_FORMAT, name=__name__)
         self.log.info(f'Starting worker pool {self.name} with pid %d...', os.getpid())

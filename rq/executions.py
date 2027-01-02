@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from .worker.base import BaseWorker
 
 from .defaults import FORMAT_KEY_PREFIX, RQ_KEY_PREFIX
-from .job import Job
+from .job import Job, JobStatus
 from .registry import BaseRegistry, StartedJobRegistry
 from .utils import as_text, current_timestamp, now, parse_composite_key
 
@@ -230,11 +230,18 @@ def prepare_execution(worker: BaseWorker, job: Job) -> Execution:
         Execution: The created Execution object
     """
     # Import here to avoid circular imports
+    from .queue import Queue
     from .worker.base import WorkerStatus
 
     with worker.connection.pipeline() as pipeline:
         heartbeat_ttl = worker.get_heartbeat_ttl(job)
+        # One transaction, so if the worker dies, only StartedJobRegistry.cleanup() recovers the job
         execution = Execution.create(job, heartbeat_ttl, pipeline=pipeline, worker_name=worker.name)
+        job.set_status(JobStatus.STARTED, pipeline=pipeline)
+        pipeline.persist(job.key)
+        if len(worker.queues) == 1:
+            queue = Queue(job.origin, connection=worker.connection)
+            pipeline.lrem(queue.intermediate_queue_key, 1, job.id)
         worker.executions[execution.id] = execution
         worker.set_state(WorkerStatus.BUSY, pipeline=pipeline)
         pipeline.execute()

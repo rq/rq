@@ -1188,8 +1188,8 @@ class TestWorker(RQTestCase):
         queue = Queue(connection=self.connection)
         job = queue.enqueue(say_hello)
         worker = Worker([queue])
-        worker.prepare_execution(job)
         self.connection.expire(job.key, 60)
+        worker.prepare_execution(job)
         worker.prepare_job_execution(job)
 
         # Updates working queue, job execution should be there
@@ -1208,15 +1208,15 @@ class TestWorker(RQTestCase):
         self.assertEqual(job.worker_name, worker.name)
         self.assertEqual(self.connection.ttl(job.key), -1)
 
-    def test_prepare_job_execution_removes_key_from_intermediate_queue(self):
-        """Prepare job execution removes job from intermediate queue."""
+    def test_prepare_execution_removes_key_from_intermediate_queue(self):
+        """Prepare execution removes job from intermediate queue."""
         queue = Queue(connection=self.connection)
         job = queue.enqueue(say_hello)
 
         Queue.dequeue_any([queue], timeout=None, connection=self.connection)
         self.assertIsNotNone(self.connection.lpos(queue.intermediate_queue_key, job.id))
         worker = Worker([queue])
-        worker.prepare_job_execution(job, remove_from_intermediate_queue=True)
+        worker.prepare_execution(job)
         self.assertIsNone(self.connection.lpos(queue.intermediate_queue_key, job.id))
         self.assertEqual(queue.count, 0)
 

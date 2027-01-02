@@ -903,6 +903,20 @@ class TestStartedJobRegistry(RQTestCase):
         self.assertIsNotNone(latest_result)
         self.assertTrue(latest_result.exc_string)  # explanation is written to exc_info
 
+    def test_cleanup_fails_job_abandoned_before_work_horse_starts(self):
+        """A job whose worker dies right after prepare_execution() is only recovered by StartedJobRegistry."""
+        worker = Worker([self.queue], connection=self.connection)
+        job = self.queue.enqueue(say_hello)
+        Queue.dequeue_any([self.queue], timeout=None, connection=self.connection)
+        worker.prepare_execution(job)
+
+        self.registry.cleanup(current_timestamp() + worker.get_heartbeat_ttl(job) + 1)
+
+        self.assertEqual(job.get_status(), JobStatus.FAILED)
+        self.assertIn(job, FailedJobRegistry(connection=self.connection))
+        # Otherwise the intermediate queue's cleanup() would fail or retry it again
+        self.assertEqual(self.queue.intermediate_queue.get_job_ids(), [])
+
     def test_cleanup_skips_finished_jobs(self):
         """Finished jobs leftover in StartedJobRegistry are dropped, not abandoned."""
         failed_job_registry = FailedJobRegistry(connection=self.connection)

@@ -15,7 +15,7 @@ from rq.utils import now
 from rq.worker import Worker
 from tests import RQTestCase
 
-from .fixtures import div_by_zero, say_hello
+from .fixtures import div_by_zero, returns_retry, say_hello
 
 
 class TestResult(RQTestCase):
@@ -315,6 +315,27 @@ class TestResult(RQTestCase):
         self.assertTrue(DEFAULT_FAILURE_TTL - 5 < job_ttl <= DEFAULT_FAILURE_TTL)
         self.assertTrue(DEFAULT_FAILURE_TTL - 5 < result_ttl <= DEFAULT_FAILURE_TTL)
 
+    def test_failure_results_default_ttl(self):
+        """Without failure_ttl, failure results expire after DEFAULT_FAILURE_TTL, like the failed job"""
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(div_by_zero)
+        Worker([queue], connection=self.connection).work(burst=True)
+        self.assertEqual(job.latest_result().type, Result.Type.FAILED)
+        self.assertAlmostEqual(self.connection.ttl(Result.get_key(job.id)), DEFAULT_FAILURE_TTL, delta=10)
+
+        job = queue.enqueue(returns_retry)
+        Worker([queue], connection=self.connection).work(burst=True, max_jobs=1)
+        self.assertEqual(job.latest_result().type, Result.Type.RETRIED)
+        self.assertAlmostEqual(self.connection.ttl(Result.get_key(job.id)), DEFAULT_FAILURE_TTL, delta=10)
+
+        # The job has used up its retry, so this run is its first and only result
+        job = queue.enqueue(returns_retry)
+        job.number_of_retries = 1
+        job.save()
+        Worker([queue], connection=self.connection).work(burst=True)
+        self.assertEqual(job.latest_result().type, Result.Type.MAX_RETRIES_EXCEEDED)
+        self.assertAlmostEqual(self.connection.ttl(Result.get_key(job.id)), DEFAULT_FAILURE_TTL, delta=10)
+
     def test_job_return_value(self):
         """Test job.return_value"""
         queue = Queue(connection=self.connection)
@@ -329,6 +350,17 @@ class TestResult(RQTestCase):
         # Returns None if latest result is a failure
         Result.create_failure(job, ttl=10, exc_string='exception')
         self.assertIsNone(job.return_value(refresh=True))
+
+    def test_refresh_invalidates_cached_result(self):
+        """A job that succeeds after a failure should expose the new result on refresh."""
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(say_hello)
+        Result.create_failure(job, ttl=10, exc_string='exception')
+        self.assertIsNone(job.return_value())
+
+        Result.create(job, Result.Type.SUCCESSFUL, ttl=10, return_value='hello')
+        job.refresh()
+        self.assertEqual(job.return_value(), 'hello')
 
     def test_job_return_value_sync(self):
         """Test job.return_value when queue.is_async=False"""
