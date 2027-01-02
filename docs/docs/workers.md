@@ -451,33 +451,68 @@ Choose the appropriate worker type based on your needs for job isolation, queue 
 
 ## Custom Job and Queue Classes
 
-You can tell the worker to use a custom class for jobs and queues using
-`--job-class` and/or `--queue-class`.
+You can customize how a worker picks a queue and how it runs a job. Here
+`CustomQueue` checks `interactive` first from 09:00 to 17:00 local time and
+`batch` first at other times. `CustomJob` prints the queue name before it
+runs each job.
 
-```console
-$ rq worker --job-class 'custom.JobClass' --queue-class 'custom.QueueClass'
-```
-
-Don't forget to use those same classes when enqueueing the jobs.
-
-For example:
+Save this as `custom.py` and run `python custom.py` with an empty local Redis
+database. The example uses [`SimpleWorker`](#simpleworker) to run both jobs
+in the same process, then exits.
 
 ```python
-from rq import Queue
+from datetime import datetime
+
+from redis import Redis
+from rq import Queue, SimpleWorker
 from rq.job import Job
 
 
 class CustomJob(Job):
-    pass
+    def perform(self):
+        print(self.origin, flush=True)
+        return super().perform()
 
 
 class CustomQueue(Queue):
     job_class = CustomJob
 
+    @classmethod
+    def dequeue_any(cls, queues, *args, **kwargs):
+        first = 'interactive' if 9 <= datetime.now().hour < 17 else 'batch'
+        queues = sorted(queues, key=lambda q: q.name != first)
+        return super().dequeue_any(queues, *args, **kwargs)
 
-queue = CustomQueue('default', connection=redis_conn)
-queue.enqueue(some_func)
+
+if __name__ == '__main__':
+    connection = Redis()
+    names = ['batch', 'interactive']
+    for name in names:
+        CustomQueue(name, connection=connection).enqueue(sum, [1, 2, 3])
+
+    worker = SimpleWorker(
+        names, connection=connection, queue_class=CustomQueue, job_class=CustomJob
+    )
+    worker.work(burst=True, logging_level='WARNING')
 ```
+
+`dequeue_any()` changes the order in which the worker checks queues. Jobs
+within each queue keep their order. A worker already waiting for a job
+checks the time again on the next call to `dequeue_any()`.
+
+Pass both classes to the worker. It calls `dequeue_any()` on its
+`queue_class`, even when you pass queue instances, and uses its own
+`job_class` when fetching jobs. This command starts a worker with the same
+classes from the directory containing `custom.py`.
+
+```console
+$ rq worker --job-class custom.CustomJob --queue-class custom.CustomQueue batch interactive
+```
+
+On Windows, add `-w rq.SimpleWorker` to avoid forking.
+
+To limit how many jobs per user can be queued or running at once, use a
+[concurrency rate limit](/docs/#concurrency-rate-limits) keyed by user ID.
 
 
 ## Custom DeathPenalty Classes
