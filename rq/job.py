@@ -1929,12 +1929,14 @@ class Job:
         return all(status.decode() in allowed_statuses for status in dependencies_statuses if status)
 
 
+_COROUTINE_THREAD_WAIT_INTERVAL = 0.05
 _COROUTINE_THREAD_CANCEL_TIMEOUT = 1.0
 
 
 def _run_coroutine_in_thread(coro: Any) -> Any:
     """Run a coroutine in a dedicated daemon thread when an event loop is already running."""
     lock = threading.Lock()
+    done = threading.Event()
     state: dict[str, Any] = {
         'loop': None,
         'task': None,
@@ -1977,15 +1979,17 @@ def _run_coroutine_in_thread(coro: Any) -> Any:
                 if runner_coro is not None:
                     runner_coro.close()
                 coro.close()
+            done.set()
 
     thread: threading.Thread | None = None
     try:
         context = copy_context()
         thread = threading.Thread(target=context.run, args=(target,), daemon=True)
         thread.start()
-        thread.join()
+        while not done.wait(timeout=_COROUTINE_THREAD_WAIT_INTERVAL):
+            pass
     except BaseException:
-        if thread is None or (thread.ident is None and not thread.is_alive()):
+        if thread is None or thread.ident is None:
             coro.close()
         else:
             with lock:
@@ -1997,8 +2001,7 @@ def _run_coroutine_in_thread(coro: Any) -> Any:
                         loop.call_soon_threadsafe(task.cancel)
                     except RuntimeError:
                         pass
-            thread.join(timeout=_COROUTINE_THREAD_CANCEL_TIMEOUT)
-            if thread.is_alive():
+            if not done.wait(timeout=_COROUTINE_THREAD_CANCEL_TIMEOUT):
                 logger.warning(
                     'Async job worker thread did not finish within %.1fs after cancellation',
                     _COROUTINE_THREAD_CANCEL_TIMEOUT,
