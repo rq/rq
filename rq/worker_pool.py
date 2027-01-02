@@ -10,7 +10,7 @@ from collections.abc import Iterable
 from enum import Enum
 from multiprocessing import Process, get_context
 from multiprocessing.process import BaseProcess
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
 from uuid import uuid4
 
 from redis import ConnectionPool, Redis
@@ -68,6 +68,7 @@ class WorkerPool:
         self.name: str = uuid4().hex
         self._burst: bool = True
         self._sleep: int = 0
+        self._logging_level: str = 'INFO'
         self.status: self.Status = self.Status.IDLE  # type: ignore
         self.worker_class: type[BaseWorker] = worker_class
         self.serializer: Serializer = serializer
@@ -82,7 +83,10 @@ class WorkerPool:
     @property
     def queues(self) -> list[Queue]:
         """Returns a list of Queue objects"""
-        return [self.queue_class(name, connection=self.connection) for name in self._queue_names]
+        return [
+            self.queue_class(name, connection=self.connection, job_class=self.job_class, serializer=self.serializer)
+            for name in self._queue_names
+        ]
 
     @property
     def number_of_active_workers(self) -> int:
@@ -154,7 +158,7 @@ class WorkerPool:
             delta = self.num_workers - len(self.worker_dict)
             if delta:
                 for i in range(delta):
-                    self.start_worker(burst=self._burst, _sleep=self._sleep)
+                    self.start_worker(burst=self._burst, _sleep=self._sleep, logging_level=self._logging_level)
 
     def get_worker_process(
         self,
@@ -194,9 +198,10 @@ class WorkerPool:
         name = uuid4().hex
         process = self.get_worker_process(name, burst=burst, _sleep=_sleep, logging_level=logging_level)
         process.start()
-        worker_data = WorkerData(name=name, pid=process.pid, process=process)  # type: ignore
+        pid = cast(int, process.pid)
+        worker_data = WorkerData(name=name, pid=pid, process=process)
         self.worker_dict[name] = worker_data
-        self.log.debug('Spawned worker: %s with PID %d', name, process.pid)
+        self.log.debug('Spawned worker: %s with PID %d', name, pid)
 
     def start_workers(self, burst: bool = True, _sleep: float = 0, logging_level: str = 'INFO'):
         """
@@ -230,6 +235,7 @@ class WorkerPool:
 
     def start(self, burst: bool = False, logging_level: str = 'INFO'):
         self._burst = burst
+        self._logging_level = logging_level
         respawn = not burst  # Don't respawn workers if burst mode is on
         setup_loghandlers(logging_level, DEFAULT_LOGGING_DATE_FORMAT, DEFAULT_LOGGING_FORMAT, name=__name__)
         self.log.info(f'Starting worker pool {self.name} with pid %d...', os.getpid())
@@ -272,7 +278,9 @@ def run_worker(
     connection = connection_class(
         connection_pool=ConnectionPool(connection_class=connection_pool_class, **connection_pool_kwargs)
     )
-    queues = [queue_class(name, connection=connection) for name in queue_names]
+    queues = [
+        queue_class(name, connection=connection, job_class=job_class, serializer=serializer) for name in queue_names
+    ]
     worker = worker_class(
         queues,
         name=worker_name,

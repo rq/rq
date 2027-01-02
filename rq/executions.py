@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from .worker.base import BaseWorker
 
 from .defaults import FORMAT_KEY_PREFIX, RQ_KEY_PREFIX
-from .job import Job
+from .job import Job, JobStatus
 from .registry import BaseRegistry, StartedJobRegistry
 from .utils import as_text, current_timestamp, now, parse_composite_key
 
@@ -132,7 +132,9 @@ class Execution:
         """Update execution heartbeat."""
         # TODO: worker heartbeat should be tied to execution heartbeat
         self.last_heartbeat = now()
-        pipeline.hset(self.key, 'last_heartbeat', self.last_heartbeat.timestamp())
+        # Write every field, not only last_heartbeat. If the hash expired while the execution is
+        # still running, this recreates a complete record that Execution.fetch() can read.
+        pipeline.hset(self.key, mapping=self.serialize())
         pipeline.expire(self.key, ttl)
         started_job_registry.add_execution(self, ttl=ttl, pipeline=pipeline, xx=True)
         ExecutionRegistry(job_id=self.job_id, connection=pipeline).add(
@@ -199,9 +201,15 @@ class ExecutionRegistry(BaseRegistry):
         return executions
 
     def delete(self, job: Job, pipeline: Pipeline):
-        """Delete the registry."""
-        executions = self.get_executions()
-        for execution in executions:
+        """Delete the registry and its executions.
+
+        An execution hash can expire before its registry entry, or be recreated by a late
+        heartbeat without all of its fields. Deletion must not depend on reading it, so only
+        worker_name is read, and only to clean up the worker's execution index.
+        """
+        for execution_id in self.get_execution_ids():
+            execution = Execution(id=execution_id, job_id=self.job_id, connection=self.connection)
+            execution.worker_name = as_text(self.connection.hget(execution.key, 'worker_name') or b'')
             execution.delete(pipeline=pipeline, job=job)
         pipeline.delete(self.key)
 
@@ -222,11 +230,18 @@ def prepare_execution(worker: BaseWorker, job: Job) -> Execution:
         Execution: The created Execution object
     """
     # Import here to avoid circular imports
+    from .queue import Queue
     from .worker.base import WorkerStatus
 
     with worker.connection.pipeline() as pipeline:
         heartbeat_ttl = worker.get_heartbeat_ttl(job)
+        # One transaction, so if the worker dies, only StartedJobRegistry.cleanup() recovers the job
         execution = Execution.create(job, heartbeat_ttl, pipeline=pipeline, worker_name=worker.name)
+        job.set_status(JobStatus.STARTED, pipeline=pipeline)
+        pipeline.persist(job.key)
+        if len(worker.queues) == 1:
+            queue = Queue(job.origin, connection=worker.connection)
+            pipeline.lrem(queue.intermediate_queue_key, 1, job.id)
         worker.executions[execution.id] = execution
         worker.set_state(WorkerStatus.BUSY, pipeline=pipeline)
         pipeline.execute()

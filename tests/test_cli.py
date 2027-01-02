@@ -6,13 +6,14 @@ from time import sleep
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+import click
 import pytest
 from click.testing import CliRunner
 from redis import Redis
 
 from rq import Queue
 from rq.cli import main
-from rq.cli.helpers import CliConfig, parse_function_arg, parse_schedule, read_config_file
+from rq.cli.helpers import CliConfig, parse_function_arg, parse_schedule_at, parse_schedule_in, read_config_file
 from rq.job import Job, JobStatus
 from rq.registry import FailedJobRegistry, ScheduledJobRegistry
 from rq.scheduler import RQScheduler
@@ -131,8 +132,24 @@ class TestRQCli(CLITestCase):
         cli_config = CliConfig(death_penalty_class='rq.job.Job')
         self.assertEqual(Job, cli_config.death_penalty_class)
 
-        with self.assertRaises(ValueError):
+        with self.assertRaises(click.BadParameter):
             CliConfig(death_penalty_class='rq.abcd')
+
+    def test_invalid_class_arguments(self):
+        """Invalid --*-class values are reported as click parameter errors"""
+        runner = CliRunner()
+        cases = [
+            ('--worker-class', 'rq.worker.NonExistantWorker'),
+            ('--job-class', 'rq.job.NonExistantJob'),
+            ('--queue-class', 'rq.queue.NonExistantQueue'),
+            ('--queue-class', 'rq.utils.get_version'),
+            ('--connection-class', 'redis.NonExistantConnection'),
+        ]
+        for option, value in cases:
+            with self.subTest(option=option, value=value):
+                result = runner.invoke(main, ['info', option, value])
+                self.assertEqual(result.exit_code, 2)
+                self.assertIn(f'Invalid value for {option}', result.output)
 
     def test_empty_nothing(self):
         """rq empty -u <url>"""
@@ -731,16 +748,13 @@ class TestRQCli(CLITestCase):
         self.assertNotEqual(result.exit_code, 0)
         self.assertIn('Not found', result.output)
 
-    def test_parse_schedule(self):
-        """executes the rq.cli.helpers.parse_schedule function"""
-        self.assertEqual(parse_schedule(None, '2000-01-23T23:45:01'), datetime(2000, 1, 23, 23, 45, 1))
+    def test_parse_schedule_at(self):
+        self.assertEqual(parse_schedule_at('2000-01-23T23:45:01'), datetime(2000, 1, 23, 23, 45, 1))
 
-        start = datetime.now(timezone.utc) + timedelta(minutes=5)
-        middle = parse_schedule('5m', None)
-        end = datetime.now(timezone.utc) + timedelta(minutes=5)
-        assert middle is not None and start is not None
-        self.assertGreater(middle, start)
-        self.assertLess(middle, end)
+    def test_parse_schedule_in(self):
+        current_time = datetime(2000, 1, 23, tzinfo=timezone.utc)
+        with patch('rq.cli.helpers.now', return_value=current_time):
+            self.assertEqual(parse_schedule_in('5m'), current_time + timedelta(minutes=5))
 
     def test_parse_function_arg(self):
         """executes the rq.cli.helpers.parse_function_arg function"""

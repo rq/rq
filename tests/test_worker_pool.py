@@ -2,6 +2,7 @@ import os
 import signal
 from multiprocessing import Process
 from time import sleep
+from unittest.mock import patch
 
 from rq.connections import get_connection_kwargs, parse_connection
 from rq.job import JobStatus
@@ -63,6 +64,23 @@ class TestWorkerPool(RQTestCase):
         self.assertEqual(len(pool.worker_dict.keys()), 2)
 
         pool.stop_workers()
+
+    def test_respawned_workers_use_pool_logging_level(self):
+        """Workers respawned by check_workers() use the logging level passed to start()"""
+        pool = WorkerPool(['default'], connection=self.connection, num_workers=1)
+
+        # start_worker() is mocked so no worker is ever registered, which makes the
+        # pool respawn one on its first check. The pool is stopped right after that.
+        with (
+            patch.object(pool, 'start_worker') as start_worker,
+            patch('rq.worker_pool.time.sleep', side_effect=lambda _: pool.request_stop()),
+        ):
+            pool.start(logging_level='WARNING')
+
+        # One call for the initial worker, one for the respawned worker
+        self.assertEqual(start_worker.call_count, 2)
+        for call in start_worker.call_args_list:
+            self.assertEqual(call.kwargs.get('logging_level'), 'WARNING')
 
     def test_reap_workers(self):
         """Dead workers are removed from worker_dict"""
@@ -190,3 +208,8 @@ class TestWorkerPool(RQTestCase):
             self.assertEqual(job.get_status(refresh=True), JobStatus.FINISHED)
         finally:
             pool.stop_workers()
+
+    def test_queues_use_job_class(self):
+        """Ensure WorkerPool.queues are built with the pool's job class"""
+        pool = WorkerPool(['foo'], connection=self.connection, job_class=CustomJob)
+        self.assertIs(pool.queues[0].job_class, CustomJob)

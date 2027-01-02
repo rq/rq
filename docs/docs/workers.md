@@ -144,7 +144,7 @@ from redis import Redis
 from rq import Queue, Worker
 
 redis = Redis()
-queue = Queue('queue_name')
+queue = Queue('queue_name', connection=redis)
 
 # Start a worker with a custom name
 worker = Worker([queue], connection=redis, name='foo')
@@ -167,14 +167,14 @@ redis = Redis()
 workers = Worker.all(connection=redis)
 
 # Returns all workers in this queue (new in version 0.10.0)
-queue = Queue('queue_name')
+queue = Queue('queue_name', connection=redis)
 workers = Worker.all(queue=queue)
 worker = workers[0]
 print(worker.name)
 
-print('Successful jobs: ' + worker.successful_job_count)
-print('Failed jobs: ' + worker.failed_job_count)
-print('Total working time: '+ worker.total_working_time)  # In seconds
+print('Successful jobs:', worker.successful_job_count)
+print('Failed jobs:', worker.failed_job_count)
+print('Total working time:', worker.total_working_time)  # In seconds
 ```
 
 `worker` also have the following properties:
@@ -195,7 +195,7 @@ If you only want to know the number of workers for monitoring purposes,
 
 ```python
 from redis import Redis
-from rq import Worker
+from rq import Queue, Worker
 
 redis = Redis()
 
@@ -216,20 +216,22 @@ When creating a worker, you can pass in a custom serializer that will be used wh
 To process jobs that were enqueued with the JSON serializer, pass either the `'json'` shorthand or the `JSONSerializer` class itself:
 
 ```python
+from redis import Redis
 from rq import Worker
 from rq.serializers import JSONSerializer
 
-worker = Worker('foo', serializer='json')  # or: serializer=JSONSerializer
+worker = Worker('foo', connection=Redis(), serializer='json')  # or: serializer=JSONSerializer
 ```
 
 You can also use the same serializer when creating the queue object:
 
 ```python
+from redis import Redis
 from rq import Queue, Worker
 from rq.serializers import JSONSerializer
 
-queue = Queue('foo', serializer='json')        # or: serializer=JSONSerializer
-worker = Worker([queue], serializer='json')    # or: serializer=JSONSerializer
+queue = Queue('foo', connection=Redis(), serializer='json')  # or: serializer=JSONSerializer
+worker = Worker([queue], serializer='json')  # or: serializer=JSONSerializer
 ```
 
 When starting workers from the command line, pass the serializer (the shorthand `json` resolves to `rq.serializers.JSONSerializer`; a dotted import path also works):
@@ -289,9 +291,7 @@ DICT_CONFIG = {
     'version': 1,
     'disable_existing_loggers': False,
     'formatters': {
-        'standard': {
-            'format': '%(asctime)s [%(levelname)s] %(name)s: %(message)s'
-        },
+        'standard': {'format': '%(asctime)s [%(levelname)s] %(name)s: %(message)s'},
     },
     'handlers': {
         'default': {
@@ -305,9 +305,9 @@ DICT_CONFIG = {
         'root': {  # root logger
             'handlers': ['default'],
             'level': 'INFO',
-            'propagate': False
+            'propagate': False,
         },
-    }
+    },
 }
 ```
 
@@ -361,9 +361,10 @@ worker to make subsequent jobs use the updated code.
 
 Usage:
 ```python
+from redis import Redis
 from rq import SimpleWorker, Queue
 
-queue = Queue('default')
+queue = Queue('default', connection=Redis())
 worker = SimpleWorker([queue])
 worker.work()
 ```
@@ -426,9 +427,10 @@ It requires POSIX; use `SimpleWorker` on Windows.
 
 Usage:
 ```python
+from redis import Redis
 from rq import SpawnWorker, Queue
 
-queue = Queue('default')
+queue = Queue('default', connection=Redis())
 worker = SpawnWorker([queue])
 worker.work()
 ```
@@ -464,11 +466,14 @@ For example:
 from rq import Queue
 from rq.job import Job
 
+
 class CustomJob(Job):
     pass
 
+
 class CustomQueue(Queue):
     job_class = CustomJob
+
 
 queue = CustomQueue('default', connection=redis_conn)
 queue.enqueue(some_func)
@@ -524,7 +529,7 @@ redis = Redis()
 
 workers = Worker.all(redis)
 for worker in workers:
-   send_shutdown_command(redis, worker.name)  # Tells worker to shutdown
+    send_shutdown_command(redis, worker.name)  # Tells worker to shutdown
 ```
 
 ### Killing a Horse
@@ -541,8 +546,8 @@ redis = Redis()
 
 workers = Worker.all(redis)
 for worker in workers:
-   if worker.state == WorkerStatus.BUSY:
-      send_kill_horse_command(redis, worker.name)
+    if worker.state == WorkerStatus.BUSY:
+        send_kill_horse_command(redis, worker.name)
 ```
 
 
@@ -576,7 +581,7 @@ rq worker-pool high default low -n 3
 Options:
 * `-u` or `--url <Redis connection URL>`: as defined in [redis-py's docs](https://redis.readthedocs.io/en/stable/connections.html#redis.Redis.from_url).
 * `-w` or `--worker-class <path.to.Worker>`: defaults to `rq.worker.Worker`. `rq.worker.SimpleWorker` is also an option.
-* `-n` or `--num-workers <number of worker>`: defaults to 2.
+* `-n` or `--num-workers <number of worker>`: defaults to 1.
 * `-b` or `--burst`: run workers in burst mode (stops after all jobs in queue have been processed).
 * `-l` or `--logging-level <level>`: defaults to `INFO`. `DEBUG`, `WARNING`, `ERROR` and `CRITICAL` are supported.
 * `-S` or `--serializer <serializer>`: accepts the shorthand `json` or `pickle`, or a dotted import path. Defaults to `rq.serializers.PickleSerializer`.

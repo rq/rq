@@ -4,7 +4,7 @@ to have a low barrier to entry while scaling incredibly well for large applicati
 It can be integrated into your web stack easily, making it suitable for projects
 of any size—from simple applications to high-volume enterprise systems.
 
-RQ requires Redis >= 5 or Valkey >= 7.2.
+RQ requires Redis >= 6.2 or Valkey >= 7.2.
 
 [![Build status](https://github.com/rq/rq/workflows/Test/badge.svg)](https://github.com/rq/rq/actions?query=workflow%3A%22Test%22)
 [![PyPI](https://img.shields.io/pypi/pyversions/rq.svg)](https://pypi.python.org/pypi/rq)
@@ -34,6 +34,7 @@ your typically lengthy or blocking function:
 ```python
 import requests
 
+
 def count_words_at_url(url):
     """Just an example function that's called async."""
     resp = requests.get(url)
@@ -53,6 +54,7 @@ And enqueue the function call:
 
 ```python
 from my_module import count_words_at_url
+
 job = queue.enqueue(count_words_at_url, 'https://stamps.id')
 ```
 
@@ -73,6 +75,7 @@ You can create multiple queues and enqueue jobs into different queues based on t
 
 ```python
 from rq import Queue
+
 high_priority_queue = Queue('high', connection=Redis())
 low_priority_queue = Queue('low', connection=Redis())
 
@@ -190,7 +193,7 @@ from myapp import cleanup_temp_files, generate_analytics_report
 cron.register(
     cleanup_temp_files,
     queue_name='maintenance',
-    interval=1800  # 30 minutes in seconds
+    interval=1800,  # 30 minutes in seconds
 )
 
 # Generate analytics report every 6 hours
@@ -199,7 +202,7 @@ cron.register(
     queue_name='reports',
     args=('daily_metrics',),
     kwargs={'format': 'json', 'recipients': ['bob@example.com']},
-    interval=21600  # 6 hours in seconds
+    interval=21600,  # 6 hours in seconds
 )
 ```
 
