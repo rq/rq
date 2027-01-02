@@ -37,18 +37,27 @@ class Repeat:
                 Can be a single integer value or a list of intervals. Defaults to 0 (immediately repeated).
 
         Raises:
-            ValueError: If times is less than 1 or if intervals contains negative values.
+            TypeError: If times or any interval is not an integer.
+            ValueError: If times is less than 1, intervals is empty, or intervals contains negative values.
         """
+        if isinstance(times, bool) or not isinstance(times, int):
+            raise TypeError('times must be an int')
         if times < 1:
             raise ValueError('times: please enter a value greater than 0')
 
-        if isinstance(interval, int):
+        if isinstance(interval, bool):
+            raise TypeError('intervals must be an int or iterable of ints')
+        elif isinstance(interval, int):
             if interval < 0:
                 raise ValueError('intervals: negative numbers are not allowed')
             self.intervals = [interval]
         elif isinstance(interval, Iterable):
             interval_list = list(interval)
+            if not interval_list:
+                raise ValueError('intervals: please enter at least one interval')
             for i in interval_list:
+                if isinstance(i, bool) or not isinstance(i, int):
+                    raise TypeError('intervals must be an int or iterable of ints')
                 if i < 0:
                     raise ValueError('intervals: negative numbers are not allowed')
             self.intervals = interval_list
