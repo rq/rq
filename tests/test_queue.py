@@ -175,6 +175,32 @@ class TestQueue(RQTestCase):
         q.remove(job.id)
         self.assertNotIn(job.id, q.job_ids)
 
+    def test_remove_limit(self):
+        q = Queue(connection=self.connection)
+        for job_id in ['a', 'b', 'a', 'c', 'a', 'd', 'a', 'e', 'a']:
+            q.push_job_id(job_id)
+
+        self.assertEqual(q.remove('a'), 1)
+        self.assertEqual(q.job_ids, ['b', 'a', 'c', 'a', 'd', 'a', 'e', 'a'])
+        self.assertEqual(q.remove('a', limit=2), 2)
+        self.assertEqual(q.job_ids, ['b', 'c', 'd', 'a', 'e', 'a'])
+        self.assertEqual(q.remove('a', limit=-1), 1)
+        self.assertEqual(q.job_ids, ['b', 'c', 'd', 'a', 'e'])
+
+    def test_remove_all_with_pipeline(self):
+        q = Queue(connection=self.connection)
+        job = q.enqueue(say_hello)
+        other = q.enqueue(say_hello)
+        q.enqueue_job(job)
+
+        with self.connection.pipeline() as pipe:
+            self.assertIs(q.remove(job, pipe, limit=0), pipe)
+            self.assertEqual(q.job_ids, [job.id, other.id, job.id])
+            self.assertEqual(pipe.execute(), [2])
+
+        self.assertEqual(q.job_ids, [other.id])
+        self.assertTrue(Job.exists(job.id, connection=self.connection))
+
     def test_jobs(self):
         """Getting jobs out of a queue."""
         q = Queue(connection=self.connection)
