@@ -445,6 +445,14 @@ class TestJob(RQTestCase):
         job2 = Job.fetch(job.id, connection=self.connection)
         self.assertEqual(job2.meta['foo'], 'bar')
 
+    def test_create_copies_meta(self):
+        """Changing a job's meta does not change the dict passed to Job.create()"""
+        meta = {'source': 'api'}
+        job = Job.create(func=fixtures.say_hello, connection=self.connection, meta=meta)
+        job.meta['foo'] = 'bar'
+        self.assertEqual(meta, {'source': 'api'})
+        self.assertEqual(job.meta, {'source': 'api', 'foo': 'bar'})
+
     def test_get_meta(self):
         """Test get_meta() function"""
         job = Job.create(func=fixtures.say_hello, args=('Lionel',), connection=self.connection)

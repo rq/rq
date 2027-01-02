@@ -383,7 +383,8 @@ class Job:
         job.failure_ttl = parse_timeout(failure_ttl)
         job.ttl = parse_timeout(ttl)
         job.timeout = parse_timeout(timeout)
-        job.meta = meta or {}
+        # Copy meta, so changing it doesn't change a dict that @job or CronJob reuses for every job
+        job.meta = dict(meta) if meta else {}
         job.group_id = group_id
 
         if retry is not None:

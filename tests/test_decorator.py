@@ -125,6 +125,21 @@ class TestDecorator(RQTestCase):
         result = hello.enqueue()
         self.assertEqual(result.meta, test_meta)
 
+    def test_decorator_meta_is_not_shared_between_jobs(self):
+        """Changing one job's meta must not change the meta of jobs enqueued after it"""
+
+        @job('default', connection=self.connection, meta={'source': 'api'})
+        def hello():
+            return 'Hello'
+
+        first = hello.enqueue()
+        first.meta['user_id'] = 42
+        first.save_meta()
+
+        second = hello.enqueue()
+        self.assertEqual(second.meta, {'source': 'api'})
+        self.assertEqual(Job.fetch(second.id, connection=self.connection).get_meta(), {'source': 'api'})
+
     def test_decorator_accepts_result_depends_on_as_argument(self):
         """Ensure that passing in depends_on to the decorator sets the
         correct dependency on the job
