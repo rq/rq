@@ -93,6 +93,18 @@ end
 )
 
 
+# Lua: remove jobs from rate_limited unless their status is rate_limited.
+# KEYS: rate_limited_key
+# ARGV: job_key_prefix, job ids...
+REMOVE_STALE_RATE_LIMITED_SCRIPT = """
+for i = 2, #ARGV do
+    if redis.call('HGET', ARGV[1] .. ARGV[i], 'status') ~= 'rate_limited' then
+        redis.call('ZREM', KEYS[1], ARGV[i])
+    end
+end
+"""
+
+
 # Lua: if both allowed and rate_limited sets are empty, drop the key from rq:rl-keys
 # and delete the config hash and sorted sets. Returns 1 if cleaned up, 0 if not empty.
 # KEYS: allowed_key, rate_limited_key, config_key, rl_keys_key
@@ -124,6 +136,7 @@ class RateLimitRegistry:
         self._acquire_script = connection.register_script(ACQUIRE_AND_ENQUEUE_SCRIPT)
         self._release_script = connection.register_script(RELEASE_AND_ENQUEUE_SCRIPT)
         self._release_stale_script = connection.register_script(RELEASE_STALE_AND_ENQUEUE_SCRIPT)
+        self._remove_stale_rate_limited_script = connection.register_script(REMOVE_STALE_RATE_LIMITED_SCRIPT)
         self._cleanup_script = connection.register_script(CLEANUP_REGISTRY_SCRIPT)
 
     def register(self, concurrency: int, pipeline: Pipeline) -> None:
@@ -320,15 +333,41 @@ class RateLimitRegistry:
                 # The status read above may be stale by now; the script re-checks it.
                 self.release_stale_and_enqueue(job_id)
 
+    def _remove_stale_rate_limited_jobs(self) -> None:
+        """Remove waiting jobs that expired or are no longer rate_limited.
+
+        Promotion drops these too, but only while there are free slots.
+        """
+        job_ids = self.get_rate_limited_job_ids()
+        if not job_ids:
+            return
+
+        with self.connection.pipeline(transaction=False) as pipeline:
+            for job_id in job_ids:
+                pipeline.hget(Job.key_for(job_id), 'status')
+            raw_statuses = pipeline.execute()
+
+        stale_job_ids = [
+            job_id
+            for job_id, raw_status in zip(job_ids, raw_statuses)
+            if not raw_status or as_text(raw_status) != JobStatus.RATE_LIMITED
+        ]
+        if stale_job_ids:
+            # The statuses read above may be stale by now; the script re-checks them.
+            self._remove_stale_rate_limited_script(
+                keys=[self.rate_limited_key], args=[Job.redis_job_namespace_prefix, *stale_job_ids]
+            )
+
     def cleanup(self) -> None:
-        """Free stale allowed slots, fill free slots with waiting jobs, then remove the
-        registry if both allowed and rate_limited are empty.
+        """Free stale allowed slots, drop stale waiting jobs, fill free slots with waiting
+        jobs, then remove the registry if both allowed and rate_limited are empty.
 
         Called during periodic maintenance to handle cases where jobs are stuck
         in rate_limited (e.g., worker crashed before releasing capacity) or where a
         job left the allowed set holding a slot it should have released.
         """
         self._release_stale_allowed_jobs()
+        self._remove_stale_rate_limited_jobs()
 
         if self.concurrency and self.acquire_and_enqueue(self.concurrency):
             return

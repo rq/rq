@@ -418,6 +418,50 @@ class TestRateLimitRegistry(RQTestCase):
         self.assertIn(rate_limited_job.id, registry.get_allowed_job_ids())
         self.assertIn(rate_limited_job.id, self.queue.job_ids)
 
+    def test_cleanup_prunes_stale_rate_limited_jobs_without_free_slots(self):
+        """cleanup() drops waiting entries that can't be promoted even when all slots are taken."""
+        registry = RateLimitRegistry(key='solo', connection=self.connection)
+        with self.connection.pipeline() as pipe:
+            registry.register(1, pipe)
+            pipe.execute()
+
+        started_job = self._make_job(status=JobStatus.STARTED)
+        canceled_job = self._make_job(status=JobStatus.CANCELED)
+        waiting_job = self._make_job(status=JobStatus.RATE_LIMITED)
+        self.connection.zadd(registry.allowed_key, {started_job.id: 1})
+        self._add_to_rate_limited_for(registry, 'expired', timestamp=1)
+        self._add_to_rate_limited_for(registry, waiting_job.id, timestamp=2)
+        self._add_to_rate_limited_for(registry, canceled_job.id, timestamp=3)
+
+        registry.cleanup()
+
+        self.assertEqual(registry.get_rate_limited_job_ids(), [waiting_job.id])
+        self.assertEqual(registry.get_allowed_job_ids(), [started_job.id])
+
+    def test_cleanup_keeps_job_rate_limited_after_status_read(self):
+        """A job that is rate limited again after cleanup reads its stale status keeps waiting."""
+        registry = RateLimitRegistry(key='solo', connection=self.connection)
+        with self.connection.pipeline() as pipe:
+            registry.register(1, pipe)
+            pipe.execute()
+
+        started_job = self._make_job(status=JobStatus.STARTED)
+        requeued_job = self._make_job(status=JobStatus.CANCELED)
+        self.connection.zadd(registry.allowed_key, {started_job.id: 1})
+        self._add_to_rate_limited_for(registry, requeued_job.id)
+
+        original_execute = Pipeline.execute
+
+        def execute_then_mark_rate_limited(self_pipe, *args, **kwargs):
+            result = original_execute(self_pipe, *args, **kwargs)
+            self.connection.hset(requeued_job.key, 'status', JobStatus.RATE_LIMITED)
+            return result
+
+        with mock.patch('redis.client.Pipeline.execute', execute_then_mark_rate_limited):
+            registry._remove_stale_rate_limited_jobs()
+
+        self.assertEqual(registry.get_rate_limited_job_ids(), [requeued_job.id])
+
     def test_cleanup_removes_registry_with_only_stale_allowed(self):
         """cleanup() deletes the registry when allowed holds only stale ids and
         rate_limited is empty."""
