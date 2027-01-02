@@ -96,8 +96,10 @@ class ColorizingStreamHandler(logging.StreamHandler):
 
     def format(self, record):
         message = logging.StreamHandler.format(self, record)
-        if self.is_tty:
-            # Don't colorize any traceback
+        if self.is_tty and ' ' in message.split('\n', 1)[0]:
+            # Don't colorize any traceback. A custom log format may also
+            # produce a first line with no space in it (e.g. "%(message)s"
+            # with a one-word message), which has nothing to split.
             parts = message.split('\n', 1)
             parts[0] = ' '.join([parts[0].split(' ', 1)[0], parts[0].split(' ', 1)[1]])
 
