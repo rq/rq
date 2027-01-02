@@ -272,6 +272,59 @@ $ rq worker --serializer json
 $ rq worker --serializer rq.serializers.JSONSerializer
 ```
 
+### Inspecting a JSON job in Redis
+
+To compare a producer in another language with RQ, enqueue one job on a
+dedicated test queue with no workers listening. Set `RQ_EXAMPLE_REDIS_URL` to
+the URL of a disposable Redis database. Keep the default binary responses so
+the client can read compressed data.
+
+```python
+import json
+import os
+import zlib
+
+from redis import Redis
+from rq import Queue
+from rq.serializers import JSONSerializer
+
+connection = Redis.from_url(os.environ["RQ_EXAMPLE_REDIS_URL"])
+queue = Queue("interop", connection=connection, serializer=JSONSerializer)
+job = queue.enqueue("operator.add", 2, 3)
+
+assert connection.lindex(queue.key, -1) == job.id.encode()
+data = connection.hget(job.key, "data")
+print(json.loads(zlib.decompress(data)))
+# ['operator.add', None, [2, 3], {}]
+print(data.hex())
+```
+
+With the default key prefix, the list `rq:queue:interop` holds the job ID.
+The hash `rq:job:<id>` holds the job's `data` alongside fields such as `origin`
+and `status`. Only the call goes in `data`. In order, the four JSON array
+elements are the function name, the bound instance (`null` for a plain
+function), positional arguments and keyword arguments.
+
+For example, a Node.js producer can generate the same call offline using
+the built-in `node:zlib` module. Save this as `compare.js` and run
+`node compare.js <hex>`, replacing `<hex>` with the second line of Python output.
+
+```javascript
+const assert = require("node:assert/strict");
+const { deflateSync, inflateSync } = require("node:zlib");
+
+const reference = Buffer.from(process.argv[2], "hex");
+const call = ["operator.add", null, [2, 3], {}];
+const candidate = deflateSync(JSON.stringify(call));
+const decode = data => JSON.parse(inflateSync(data).toString("utf8"));
+assert.deepEqual(decode(candidate), decode(reference));
+```
+
+Compare decoded values because JSON whitespace and compression settings
+can change the bytes. This checks the call payload only. Use RQ to enqueue
+jobs so it maintains the surrounding metadata and queue state. The Redis
+layout is internal and can change between releases.
+
 ## Accessing The "current" Job from within the job function
 
 Since job functions are regular Python functions, you must retrieve the
