@@ -4,10 +4,12 @@ from unittest import mock
 from unittest.mock import ANY
 
 import pytest
+from redis import ConnectionPool, Redis
 
 from rq.defaults import DEFAULT_FAILURE_TTL
 from rq.exceptions import AbandonedJobError, InvalidJobOperation
 from rq.executions import Execution
+from rq.group import Group
 from rq.job import Dependency, Job, JobStatus, Retry, requeue_job
 from rq.queue import Queue
 from rq.registry import (
@@ -957,6 +959,254 @@ class TestStartedJobRegistry(RQTestCase):
         self.assertEqual(self.queue.get_job_ids(), [job.id])
         self.assertEqual(Job.fetch(job.id, connection=self.connection).retries_left, 0)
         self.assertFalse(self.connection.exists(self.registry.cleanup_lock_key))
+
+    def _create_abandoned_job(self, **kwargs) -> Job:
+        """Create a STARTED job whose only execution has expired."""
+        job = self.queue.enqueue(say_hello, **kwargs)
+        self.queue.remove(job)
+        job.set_status(JobStatus.STARTED)
+        self.connection.zadd(self.registry.key, {f'{job.id}:execution_id': 1})
+        return job
+
+    def test_cleanup_leaves_replaced_job_alone(self):
+        """A job that reuses the ID of an abandoned job during cleanup isn't overwritten."""
+        other_queue = Queue('other', connection=self.connection)
+
+        for retry in (Retry(max=1), Retry(max=1, interval=60), None):
+            with self.subTest(retry=retry):
+                job = self._create_abandoned_job(args=('old',), retry=retry)
+
+                def replace_job(*args):
+                    Job.fetch(job.id, connection=self.connection).delete()
+                    other_queue.enqueue(say_hello, args=('new',), job_id=job.id, unique=True)
+
+                with mock.patch('rq.registry.execute_failure_callback', side_effect=replace_job):
+                    self.registry.cleanup()
+
+                new_job = Job.fetch(job.id, connection=self.connection)
+                self.assertEqual(new_job.args, ('new',))
+                self.assertEqual(new_job.origin, other_queue.name)
+                self.assertEqual(new_job.get_status(), JobStatus.QUEUED)
+                self.assertEqual(other_queue.get_job_ids(), [job.id])
+                self.assertEqual(self.queue.get_job_ids(), [])
+                self.assertNotIn(job, self.queue.scheduled_job_registry)
+                self.assertNotIn(job, self.queue.failed_job_registry)
+                self.assertEqual(self.registry.get_job_ids(cleanup=False), [])
+                other_queue.empty()
+
+    def test_cleanup_leaves_deleted_job_alone(self):
+        """A job that is deleted during cleanup isn't recreated."""
+        for has_late_heartbeat in (False, True):
+            with self.subTest(has_late_heartbeat=has_late_heartbeat):
+                job = self._create_abandoned_job(retry=Retry(max=1))
+
+                def delete_job(*args):
+                    job.delete()
+                    if has_late_heartbeat:
+                        # Leaves a hash that only has last_heartbeat
+                        job.heartbeat(now(), 60)
+
+                with mock.patch('rq.registry.execute_failure_callback', side_effect=delete_job):
+                    self.registry.cleanup()
+
+                self.assertIsNone(self.connection.hget(job.key, 'data'))
+                self.assertEqual(self.queue.get_job_ids(), [])
+
+    def test_cleanup_handles_job_whose_status_is_set_by_callback(self):
+        """A failure callback that sets the job's status doesn't prevent the job from being retried."""
+
+        def set_status(callback_job, *args):
+            callback_job.set_status(JobStatus.FAILED)
+
+        def fetch_and_set_status(callback_job, *args):
+            Job.fetch(callback_job.id, connection=self.connection).set_status(JobStatus.FAILED)
+
+        for callback in (set_status, fetch_and_set_status):
+            with self.subTest(callback=callback.__name__):
+                job = self._create_abandoned_job(retry=Retry(max=1))
+
+                with mock.patch('rq.registry.execute_failure_callback', side_effect=callback):
+                    self.registry.cleanup()
+
+                self.assertEqual(self.queue.get_job_ids(), [job.id])
+                self.assertEqual(job.get_status(), JobStatus.QUEUED)
+                self.queue.empty()
+
+    def test_cleanup_leaves_job_canceled_by_callback_alone(self):
+        """A job that its failure callback cancels stays canceled."""
+        for retry in (Retry(max=1), None):
+            with self.subTest(retry=retry):
+                job = self._create_abandoned_job(retry=retry)
+
+                with mock.patch(
+                    'rq.registry.execute_failure_callback',
+                    side_effect=lambda callback_job, *args: callback_job.cancel(),
+                ):
+                    self.registry.cleanup()
+
+                self.assertEqual(job.get_status(), JobStatus.CANCELED)
+                self.assertEqual(self.queue.get_job_ids(), [])
+                self.assertNotIn(job, self.queue.failed_job_registry)
+
+    def test_cleanup_leaves_job_failed_by_its_worker_alone(self):
+        """A job that its worker fails during cleanup isn't failed twice."""
+        job = self._create_abandoned_job()
+
+        def fail_job(callback_job, *args):
+            worker_job = Job.fetch(job.id, connection=self.connection)
+            with self.connection.pipeline() as pipeline:
+                worker_job.set_status(JobStatus.FAILED, pipeline=pipeline)
+                worker_job._handle_failure('worker error', pipeline)
+                pipeline.zrem(self.registry.key, f'{job.id}:execution_id')
+                pipeline.execute()
+
+        with mock.patch('rq.registry.execute_failure_callback', side_effect=fail_job):
+            self.registry.cleanup()
+
+        self.assertEqual([result.exc_string for result in job.results()], ['worker error'])
+
+    def test_cleanup_retry_keeps_updated_meta(self):
+        """Retrying keeps meta that was saved during cleanup or changed by a callback."""
+
+        def save_meta(callback_job, *args):
+            other_job = Job.fetch(callback_job.id, connection=self.connection)
+            other_job.meta['new'] = 1
+            other_job.save_meta()
+
+        def change_meta(callback_job, *args):
+            callback_job.meta['new'] = 1
+
+        for retry in (Retry(max=1), Retry(max=1, interval=10)):
+            for callback in (save_meta, change_meta):
+                with self.subTest(retry=retry, callback=callback):
+                    job = self._create_abandoned_job(retry=retry, meta={'old': 1})
+                    with mock.patch('rq.registry.execute_failure_callback', side_effect=callback):
+                        self.registry.cleanup()
+                    self.assertEqual(job.get_meta(), {'old': 1, 'new': 1})
+
+    def test_cleanup_deletes_job_with_single_connection(self):
+        """Failing a job with failure_ttl=0 doesn't need a second connection."""
+        pool = ConnectionPool(max_connections=1, **self.connection.connection_pool.connection_kwargs)
+        group = Group.create(connection=self.connection)
+        for group_id in (None, group.name):
+            with self.subTest(group_id=group_id):
+                job = self._create_abandoned_job(failure_ttl=0)
+                with self.connection.pipeline() as pipeline:
+                    execution = Execution.create(job, ttl=100, pipeline=pipeline, worker_name='worker')
+                    pipeline.execute()
+                if group_id:
+                    group._add_jobs([job], pipeline=self.connection.pipeline())
+                    job.group_id = group_id
+                    job.save()
+
+                StartedJobRegistry(self.queue.name, connection=Redis(connection_pool=pool)).cleanup()
+
+                self.assertFalse(Job.exists(job.id, connection=self.connection))
+                self.assertFalse(self.connection.exists(execution.key))
+
+    def test_cleanup_sends_webhook_when_slot_release_raises(self):
+        """A job whose failure is committed gets its webhook even if its slot can't be released."""
+        self._create_abandoned_job()
+
+        with (
+            mock.patch('rq.registry.release_slot', side_effect=ValueError),
+            mock.patch.object(Job, 'send_webhooks') as send_webhooks,
+        ):
+            self.assertRaises(ValueError, self.registry.cleanup)
+
+        send_webhooks.assert_called_once()
+
+    def test_cleanup_retries_job_with_single_connection(self):
+        """Retrying an abandoned job doesn't need more than one connection."""
+        job = self._create_abandoned_job(retry=Retry(max=1))
+        pool_kwargs = {**self.connection.connection_pool.connection_kwargs, 'max_connections': 1}
+        connection = Redis(connection_pool=ConnectionPool(**pool_kwargs))
+
+        StartedJobRegistry(connection=connection).cleanup()
+
+        self.assertEqual(self.queue.get_job_ids(), [job.id])
+
+    def test_cleanup_checks_job_again_when_it_changes_before_commit(self):
+        """A job that changes right before the commit is only written to if it's still abandoned."""
+        retry_job = Job.retry
+
+        for is_replaced in (False, True):
+            with self.subTest(is_replaced=is_replaced):
+                job = self._create_abandoned_job(retry=Retry(max=2))
+                changed = []
+
+                def retry_with_concurrent_change(self_, queue, pipeline):
+                    if not changed:
+                        changed.append(True)
+                        if is_replaced:
+                            job.set_status(JobStatus.FINISHED)
+                        else:
+                            self.connection.hset(job.key, 'worker_name', 'other')
+                    retry_job(self_, queue, pipeline)
+
+                with mock.patch.object(Job, 'retry', retry_with_concurrent_change):
+                    self.registry.cleanup()
+
+                job.refresh()
+                self.assertEqual(self.queue.get_job_ids(), [] if is_replaced else [job.id])
+                self.assertEqual(job.get_status(), JobStatus.FINISHED if is_replaced else JobStatus.QUEUED)
+                self.assertEqual(job.retries_left, 2 if is_replaced else 1)
+                self.queue.empty()
+
+    def test_cleanup_leaves_job_alone_when_its_execution_is_renewed(self):
+        """A job whose worker sends a late heartbeat during cleanup isn't abandoned."""
+        for retry in (Retry(max=1), None):
+            with self.subTest(retry=retry):
+                job = self._create_abandoned_job(retry=retry)
+                entry = f'{job.id}:execution_id'
+
+                def renew_execution(*args):
+                    self.connection.zadd(self.registry.key, {entry: current_timestamp() + 60}, xx=True)
+
+                with mock.patch('rq.registry.execute_failure_callback', side_effect=renew_execution):
+                    self.registry.cleanup()
+
+                self.assertEqual(job.get_status(), JobStatus.STARTED)
+                self.assertEqual(self.queue.get_job_ids(), [])
+                self.assertNotIn(job, self.queue.failed_job_registry)
+                self.assertEqual(self.registry.get_job_ids(cleanup=False), [job.id])
+                self.connection.zrem(self.registry.key, entry)
+
+    def test_cleanup_sends_webhooks_after_handling_all_jobs(self):
+        """A slow webhook doesn't delay the recovery of other abandoned jobs."""
+        jobs = [self._create_abandoned_job() for _ in range(2)]
+        statuses = []
+
+        def send_webhooks(*args, **kwargs):
+            statuses.append([job.get_status() for job in jobs])
+
+        with mock.patch.object(Job, 'send_webhooks', side_effect=send_webhooks):
+            self.registry.cleanup()
+
+        self.assertEqual(statuses, [[JobStatus.FAILED, JobStatus.FAILED]] * 2)
+
+    def test_cleanup_sends_webhooks_when_a_later_job_raises(self):
+        """The webhooks of jobs that are already failed are sent even if cleanup doesn't finish."""
+        for _ in range(2):
+            self._create_abandoned_job()
+        exception_handler = mock.Mock(side_effect=[True, ValueError()])
+
+        with mock.patch.object(Job, 'send_webhooks') as send_webhooks:
+            with self.assertRaises(ValueError):
+                self.registry.cleanup(exception_handlers=[exception_handler])
+
+        send_webhooks.assert_called_once()
+        self.assertFalse(self.connection.exists(self.registry.cleanup_lock_key))
+
+    def test_cleanup_handles_job_with_multiple_expired_executions_once(self):
+        """A job with several expired executions is only retried once."""
+        job = self._create_abandoned_job(retry=Retry(max=2))
+        self.connection.zadd(self.registry.key, {f'{job.id}:execution_2': 2})
+
+        self.registry.cleanup()
+
+        self.assertEqual(self.queue.get_job_ids(), [job.id])
+        self.assertEqual(self.registry.get_job_ids(cleanup=False), [])
 
     def test_cleanup_continues_when_failure_callback_raises(self):
         """A raising failure callback must not stop the job from being moved to the

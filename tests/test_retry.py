@@ -180,6 +180,28 @@ class TestRetry(RQTestCase):
         now = datetime.now(timezone.utc)
         self.assertTrue(now + timedelta(seconds=3) < scheduled_time < now + timedelta(seconds=10))
 
+    def test_scheduled_retry_status_is_set_in_pipeline(self):
+        """A job isn't marked SCHEDULED unless it's also added to ScheduledJobRegistry"""
+        queue = Queue(connection=self.connection)
+        retry = Retry(max=1, interval=5)
+        now = datetime.now(timezone.utc)
+
+        job = queue.enqueue(say_hello, retry=retry)
+        with self.connection.pipeline() as pipeline:
+            job.retry(queue, pipeline)
+            self.assertEqual(job.get_status(), JobStatus.QUEUED)
+            pipeline.execute()
+        self.assertEqual(job.get_status(), JobStatus.SCHEDULED)
+        self.assertIn(job, queue.scheduled_job_registry)
+
+        job = queue.enqueue(say_hello)
+        with self.connection.pipeline() as pipeline:
+            job._handle_retry_result(queue, pipeline, retry, 'exec-1', now, now)
+            self.assertEqual(job.get_status(), JobStatus.QUEUED)
+            pipeline.execute()
+        self.assertEqual(job.get_status(), JobStatus.SCHEDULED)
+        self.assertIn(job, queue.scheduled_job_registry)
+
     def test_cleanup_handles_retries(self):
         """Expired jobs should also be retried"""
         queue = Queue(connection=self.connection)

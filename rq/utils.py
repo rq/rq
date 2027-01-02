@@ -23,6 +23,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     TypeVar,
+    cast,
     overload,
 )
 
@@ -32,6 +33,7 @@ from .exceptions import TimeoutFormatError
 
 if TYPE_CHECKING:
     from redis import Redis
+    from redis.client import Pipeline
 
     from .job import Job
     from .queue import Queue
@@ -623,3 +625,21 @@ def parse_composite_key(composite_key: str) -> tuple[str, str]:
         return (result[0], '')
     job_id, execution_id = result
     return (job_id, execution_id)
+
+
+def execute_immediately(connection: Redis, pipeline: Pipeline | Redis | None, *args) -> Any:
+    """Runs a command now, even if `pipeline` is already buffering a transaction.
+
+    A watching pipeline holds a connection, so using it avoids taking a second one from the pool.
+
+    Args:
+        connection (Redis): The connection to use when there is no watching pipeline
+        pipeline (Optional[Union[Pipeline, Redis]]): The caller's pipeline, or the connection if it has none
+        *args: The command and its arguments
+
+    Returns:
+        Any: The command's response
+    """
+    if getattr(pipeline, 'watching', False):
+        return cast('Pipeline', pipeline).immediate_execute_command(*args)
+    return connection.execute_command(*args)

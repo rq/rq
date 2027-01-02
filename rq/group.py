@@ -12,7 +12,7 @@ from .exceptions import NoSuchGroupError
 from .job import Job
 from .queue import EnqueueData
 from .serializers import resolve_serializer
-from .utils import as_text, missing_keys
+from .utils import as_text, execute_immediately, missing_keys
 
 
 class Group:
@@ -74,10 +74,10 @@ class Group:
         return cls(name=name, connection=connection, serializer=serializer)
 
     @classmethod
-    def fetch(cls, name: str, connection: Redis, serializer=None):
-        """Fetch an existing group from Redis"""
+    def fetch(cls, name: str, connection: Redis, serializer=None, pipeline: Pipeline | None = None):
+        """Fetch an existing group from Redis. If `pipeline` is watching, the check runs on its connection."""
         group = cls(name=name, connection=connection, serializer=serializer)
-        if not connection.exists(Group.get_key(group.name)):
+        if not execute_immediately(connection, pipeline, 'EXISTS', Group.get_key(group.name)):
             raise NoSuchGroupError
         return group
 
