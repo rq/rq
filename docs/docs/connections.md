@@ -142,12 +142,12 @@ concurrency rate limits and `Queue.empty()`. The flag turns the check off.
 With Docker, that means an image tag ending in `-full`:
 
 ```console
-$ docker run -p 6379:6380 kividb/kividb:v1.3.2-full
+$ docker run -p 127.0.0.1:6379:6380 kividb/kividb:v1.3.2-full
 ```
 
 The default KiviDB image does not include Lua, and some RQ features, such as concurrency rate limits and
 `Queue.empty()`, run Lua scripts. KiviDB listens on port 6380 by default, so the example above maps it to
-the usual Redis port, 6379.
+the usual Redis port, 6379, bound to localhost only since the example sets no password.
 
 
 ### Timeout
